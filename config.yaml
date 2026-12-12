@@ -1,0 +1,466 @@
+# ============================================================
+# 黑子的篮球：街头对决 - 每日任务脚本配置
+# 所有坐标基于真实分辨率 1600x900（横屏），现场采集
+# 修改界面后只需改这里，不用动代码
+# ============================================================
+
+device:
+  serial: "127.0.0.1:7555"
+  adb_path: "C:\\MyApp\\MuMuPlayer\\nx_device\\15.0\\shell\\adb.exe"
+  package: "com.dyyfgame.kuroko.yofun.mumu"
+  width: 1600          # 游戏横屏后的截图宽度（所有坐标/模板的基准）
+  height: 900          # 游戏横屏后的截图高度
+  density: 240         # 标准 DPI；DPI 不同会导致游戏内 UI 缩放不同，模板/坐标会错位
+  account: "acc01"     # 账号标识：用于隔离复盘素材目录 logs/unknown/acc01/；多开时每个号改不同值
+
+runtime:
+  action_delay: 0.8          # 每次点击后的基础等待（秒）
+  page_delay: 1.5            # 页面切换等待
+  popup_delay: 1.2           # 弹窗出现后的等待
+  max_retry: 3               # 单步重试次数
+  retry_backoff: 0.8         # 重试间隔递增
+  max_scroll: 12             # 列表下滑最大次数（防止死循环）
+  scroll_duration_ms: 350    # 滑动动画时长
+  human_jitter: 0.25         # 操作间隔随机抖动上限（秒）
+
+# 全局通用坐标
+common:
+  back_button: [55, 50]              # 左上角 Esc 返回（各二级页面通用）
+  popup_dismiss: [800, 30]           # 恭喜获得弹窗：客户端顶部正中（避开弹窗内容）
+  generic_popup_close: [1250, 200]   # 普通弹窗（如加入赛区）右上角 X
+  popup_continue: [800, 846]         # 弹窗底部"点击屏幕继续"（集训营托管结果/奖励）
+  main_tab_bottom_y: 875             # 主界面底部主菜单 y 坐标
+
+# ---------------- 弹窗登记表 ----------------
+# 引擎在每个动作前后扫描，命中就按 close 规则关闭，循环到干净为止
+# signal: 用 signals 里的哪个信号识别；close: tap=点坐标 / back=返回
+# auto_close: false 表示任务流程需要它（如购买弹窗），不自动关
+# unknown_policy: 未在登记表内但检测到"可疑面板"时的处理（abort=抛异常停止）
+popups:
+  # 未登记弹窗的处理策略：
+  #   abort       —— 直接中止（最保守，但会卡住整个流程）
+  #   safe_close  —— 先按 safe_close 序列尝试安全退出，全部失败才中止
+  #   ignore      —— 忽略继续（不推荐，容易在错误界面乱点）
+  unknown_policy: safe_close
+  unknown_detect:
+    desc: "陌生弹窗兜底：普通页面≤223，弹窗白面板≥229，取中间值"
+    kind: brightness_above
+    box: [500, 250, 1100, 650]
+    min: 226
+  # 已知的浅色业务页面：命中这些信号时不做"陌生弹窗"判定。
+  # 小助手任务页是大面积浅色 UI（亮度超过阈值），不加会被误判成弹窗并被乱点关闭。
+  unknown_ignore: [task_page]
+  # 通用关闭序列：只用"不会进入游戏内容"的安全点位，按顺序尝试，
+  # 每一步后复检是否已离开陌生弹窗；成功即停止。
+  # 顺序设计：先右上X（最常见）→ 备用X → 底部"点击屏幕继续" → 最后才按返回键
+  # （返回键放最后，因为部分游戏不拦截会直接退出游戏）
+  safe_close:
+    desc: "未登记弹窗的通用安全关闭序列"
+    steps:
+      - {type: tap, at: [1392, 74], wait: 1.2}     # 右上角 X（全屏/活动类弹窗）
+      - {type: tap, at: [1250, 200], wait: 1.2}    # 备用 X（普通面板右上）
+      - {type: tap, at: [800, 846], wait: 1.2}     # 底部"点击屏幕继续/关闭"
+      - {type: back, wait: 1.5}                    # 返回键（兜底）
+  items:
+    # 全屏活动介绍弹窗（会盖住一切），必须最先处理：先勾"今日不再提示"再关闭，
+    # 避免当天反复弹出打断后续任务。
+    - id: activity_intro
+      desc: "活动上线介绍弹窗（群星闪耀·巨星同行；左下两按钮点不动，只能点右上X）"
+      signal: activity_intro
+      close: {type: tap, at: [1392, 74]}
+      auto_close: true
+    # congrats 是最底层之上的奖励遮罩弹窗，必须排在最前：
+    # 签到/抽奖的"恭喜获得"会盖住底层弹窗，若底层弹窗先被识别会导致点空、日志错乱。
+    - id: congrats
+      desc: "恭喜获得弹窗（顶层奖励遮罩，优先关闭）"
+      signal: popup_congrats
+      close: {type: tap, at: [800, 30]}
+      auto_close: true
+    - id: signin_dialog
+      # 遇即签到，而不是点X关掉：否则任何 ensure_main/dismiss 清场都会把签到弹窗
+      # "静默关闭"，导致当天漏签（12-09 已实际发生）。序列 = 点签到 → 关"恭喜获得" → 关弹窗本体。
+      desc: "累计签到送好礼弹窗（遇即签到：点签到→关祝贺→关弹窗）"
+      signal: signin_dialog
+      close: {type: sequence, steps: [[1375, 745], [800, 30], [1520, 115]], interval: 1.5}
+      auto_close: true
+    - id: region
+      desc: "加入赛区等普通弹窗"
+      signal: generic_panel
+      close: {type: tap, at: [1239, 198]}
+      auto_close: true
+    - id: camp_result
+      desc: "托管结果/奖励弹窗"
+      signal: camp_result
+      close: {type: tap, at: [800, 846]}
+      auto_close: true
+    - id: camp_result_list
+      desc: "托管结果【列表】弹窗（场次胜负列表，点屏幕继续）"
+      signal: camp_result_list
+      close: {type: tap, at: [800, 856]}
+      auto_close: true
+    - id: purchase
+      desc: "商城购买数量弹窗（任务需要，不自动关）"
+      signal: purchase_dialog
+      auto_close: false
+    - id: season_dialog
+      desc: "赛季重置弹窗：点击屏幕继续"
+      signal: season_dialog
+      close: {type: tap, at: [800, 846]}
+      auto_close: true
+    - id: guide_dialog
+      desc: "玩法介绍弹窗：下一步"
+      signal: guide_dialog
+      close: {type: tap, at: [1413, 739]}
+      auto_close: true
+    - id: tactic_dialog
+      desc: "战术介绍弹窗：确认"
+      signal: tactic_dialog
+      close: {type: tap, at: [1413, 739]}
+      auto_close: true
+
+# 界面特征检测区域（用于判断当前状态）
+# 每个检测项：区域 + 参考色 + 容差 + 命中比例
+signals:
+  popup_congrats:
+    desc: "恭喜获得横幅模板（左上角蓝色横幅，位置随弹窗类型变化，需搜索）"
+    kind: template
+    template: congrats_banner.png
+    box: [0, 80, 500, 320]
+    threshold: 0.75
+  gift_claimed:
+    desc: "每日礼包已领取（绿色对勾占比：已领取0.37 / 未领取0.001）"
+    kind: green
+    box: [510, 200, 550, 240]
+    dominance: 15
+    min_ratio: 0.15
+  camp_timer:
+    desc: "托管中的'托管中'文字（不含时间数字，避免计时变化后失配；小模板需 step=1）"
+    kind: template
+    template: camp_timer.png
+    box: [1050, 600, 1600, 830]
+    threshold: 0.8
+    step: 1
+  camp_no_times:
+    desc: "剩余次数显示 0/10（今日托管已用完）——只裁数字部分，避免'剩余次数'文字导致任意 x/10 都匹配"
+    kind: template
+    template: camp_no_times.png
+    box: [1150, 600, 1520, 700]
+    threshold: 0.9
+    step: 1          # 小模板，step2 会掉到 0.71，必须 step1（实测 0/10=1.000，10/10=0.750）
+  at_main:
+    desc: "主界面底部菜单栏模板（亮度判断会误判浅色二级页，必须用模板）"
+    kind: template
+    template: main_menu.png
+    box: [0, 825, 500, 895]
+    threshold: 0.9
+  signin_dialog:
+    desc: "累计签到送好礼弹窗标题（遮挡主界面上半部分但底部菜单栏可见）"
+    kind: template
+    template: signin_dialog.png
+    box: [300, 0, 1300, 200]
+    threshold: 0.7
+  generic_panel:
+    desc: "加入赛区弹窗标题栏模板"
+    kind: template
+    template: region_dialog.png
+    box: [200, 80, 1300, 350]
+    threshold: 0.75
+  camp_result:
+    desc: "托管结果弹窗：底部'点击空白区域继续'文字（正常集训页无此文字）"
+    kind: template
+    template: camp_result_dialog.png
+    box: [400, 700, 1300, 880]
+    threshold: 0.75
+  camp_result_list:
+    desc: "托管结果【列表】弹窗：顶部'托管结果'标题（场次胜负列表，底部点击屏幕继续）"
+    kind: template
+    template: camp_result_list.png
+    box: [400, 40, 1200, 150]
+    threshold: 0.85
+  login_kicked:
+    desc: "账号在其他地方登录（异地登录强制下线）——识别到必须立即中止，禁止点'重新登录'"
+    kind: template
+    template: login_kicked.png
+    box: [600, 380, 1050, 500]
+    threshold: 0.8
+    step: 1
+  free_draw:
+    desc: "潜力'免费抽1次'按钮（每日仅1次免费；免费次数用完后按钮变为消耗潜力券，此时必须跳过，绝不能点）"
+    kind: template
+    template: free_draw.png
+    box: [580, 700, 930, 840]
+    threshold: 0.85
+    step: 1
+  free_draw_t3:
+    desc: "扭蛋'免费'按钮（免费未刷新时按钮变为'扭蛋券1 抽1次'，此时必须跳过，绝不能点）"
+    kind: template
+    template: free_draw_t3.png
+    box: [850, 700, 1250, 850]
+    threshold: 0.85
+  activity_intro:
+    desc: "活动上线介绍弹窗（群星闪耀·巨星同行，全屏活动页，左下'今日不再提示'）"
+    kind: template
+    template: activity_intro.png
+    box: [800, 120, 1400, 300]
+    threshold: 0.85
+    step: 3
+  # ---------- T7 小助手任务页 ----------
+  task_page:
+    desc: "任务页左上'TASK 任务'标题（确认已进入小助手任务页）"
+    kind: template
+    template: task_page.png
+    box: [0, 0, 420, 160]
+    threshold: 0.8
+  claim_text:
+    desc: "'一键领取'文字（每日任务/快捷领奖页通用；已领取时按钮整体消失）"
+    kind: template
+    template: claim_text.png
+    box: [950, 80, 1400, 450]
+    threshold: 0.75
+  claim_growth:
+    desc: "成长任务页的一键领取按钮（样式与其它页不同，需单独模板）"
+    kind: template
+    template: claim_growth.png
+    box: [1000, 280, 1400, 430]
+    threshold: 0.78
+  task_menu:
+    desc: "任务页左侧一级'任务'按钮（点击切换抽屉展开/收起）"
+    kind: template
+    template: task_menu.png
+    box: [0, 150, 260, 270]
+    threshold: 0.8
+  task_sub_daily:
+    desc: "抽屉展开后的二级'每日任务'（展开=0.89，收起=0.64；用于判断抽屉是否已展开）"
+    kind: template
+    template: task_sub_daily.png
+    box: [0, 250, 260, 340]
+    threshold: 0.8
+  # ---------- 账号轮换 ----------
+  mumu_float_ball:
+    desc: "MuMu 悬浮球（位置可自定义，须全屏搜索；球体左半在屏幕外，模板为可见部分）"
+    kind: template
+    template: mumu_float_ball.png
+    box: [0, 0, 1600, 900]
+    threshold: 0.9            # 紧凑球体模板：主界面 1.0/0.947，登录页 0.78
+  login_page:
+    desc: "登录页'帝光'开屏（有'注销'入口、无主界面底栏；顶部编号随账号变化）"
+    kind: template
+    template: login_page.png
+    box: [600, 350, 1050, 700]   # 模板 350x270，搜索框必须比模板大，否则永远匹配不到
+    threshold: 0.8
+  honey_unsold:
+    desc: "蜂蜜柠檬×10 的'日限购: 0/100'（今日尚未购买）；已购买时显示 5/100 等，模板不匹配"
+    kind: template
+    template: honey_unsold.png
+    box: [700, 300, 1200, 750]   # gate 会按目标位置动态覆盖此 box
+    threshold: 0.985             # 实测真实画面：0/100=1.000，5/100=0.966（此前用缩放截图误测为0.83）
+                                 # 取0.985 才能拦住 5/100；再配合 T4 的 daily_guard 硬保险
+    step: 1                      # 限定小区域时 step2 会错位1px，必须 step1（区域小不影响速度）
+  season_dialog:
+    desc: "赛季重置弹窗：底部'点击屏幕继续'"
+    kind: template
+    template: season_dialog.png
+    box: [500, 700, 1100, 900]
+    threshold: 0.82
+  guide_dialog:
+    desc: "玩法介绍弹窗：蓝条标题（与战术介绍可区分）"
+    kind: template
+    template: guide_dialog.png
+    box: [950, 180, 1200, 280]
+    threshold: 0.82
+  tactic_dialog:
+    desc: "战术介绍弹窗：蓝条标题（与玩法介绍可区分）"
+    kind: template
+    template: tactic_dialog.png
+    box: [950, 180, 1200, 280]
+    threshold: 0.82
+  bright_panel:
+    desc: "陌生弹窗兜底：中央大面板且整体高亮（用于抛异常，不自动关）"
+    kind: brightness_above
+    box: [500, 250, 1100, 650]
+    min: 190
+  signin_popup:
+    desc: "累计签到送好礼弹窗的签到按钮（弹窗顶部不暗，不能用恭喜获得信号）"
+    kind: template
+    template: signin_button.png
+    box: [1150, 650, 1580, 830]
+    threshold: 0.75
+  purchase_dialog:
+    desc: "商城购买数量弹窗的'购买商品'标题（默认数量5，总价1000）"
+    kind: template
+    template: purchase_dialog.png
+    box: [100, 50, 700, 250]
+    threshold: 0.7
+  daily_drawer_open:
+    desc: "日常商城抽屉已展开：二级'日常商城'项出现"
+    kind: template
+    template: daily_sub.png
+    box: [0, 60, 200, 850]
+    threshold: 0.75
+  daily_shop_page:
+    desc: "日常商城页特征：左侧菜单出现'日常商城(二级)+交易券商店'（商品会变，菜单结构稳定）"
+    kind: template
+    template: daily_page_marker.png
+    box: [0, 580, 230, 880]
+    threshold: 0.85
+
+# 任务定义：步骤序列
+# action 类型：tap / swipe / wait / detect / tap_if / scroll_until
+tasks:
+  # T2 必须第一个执行：签到弹窗在首次进入时出现，晚执行会被其他操作关掉
+  - id: T2
+    name: "每日签到"
+    enabled: true
+    skip_ensure_main: true            # 签到弹窗出现时不能先返回主界面（会被关掉）
+    steps:
+      - {action: detect, signal: signin_dialog, skip_if_absent: true, desc: "有签到弹窗才签到，无则跳过"}
+      - {action: tap, at: [1375, 745], wait: 1.5, no_dismiss: true, desc: "点击签到按钮（不清场，保留恭喜获得给下一步关闭）"}
+      - {action: verify_popup, optional: true, desc: "验证恭喜获得（已签到则安全跳过）"}
+      - {action: dismiss_popup, desc: "关闭恭喜获得弹窗"}
+      - {action: close_popup, popup: signin_dialog, desc: "关闭签到弹窗本体（右上角X）"}
+
+  - id: T1
+    name: "每日免费礼物"
+    enabled: true
+    steps:
+      - {action: tap, at: [72, 665], wait: 1.5, expect_not: at_main, desc: "主界面 → 活动大厅"}
+      - {action: tap, at: [60, 270], wait: 1.5, desc: "一级菜单 → 福利活动"}
+      - {action: tap, at: [295, 635], wait: 1.5, desc: "二级菜单 → 每日礼包"}
+      - {action: detect, signal: gift_claimed, skip_task: true, desc: "已领取则跳过"}
+      - {action: tap, at: [575, 255], wait: 1.5, desc: "点击免费按钮"}
+      - {action: verify_popup, desc: "验证恭喜获得弹窗"}
+      - {action: dismiss_popup, desc: "顶部正中关闭弹窗"}
+
+  - id: T3
+    name: "每日抽奖（心愿扭蛋）"
+    enabled: true
+    steps:
+      - {action: tap, at: [72, 380], wait: 1.5, expect_not: at_main, desc: "主界面 → 扭蛋"}
+      - {action: tap, at: [150, 830], wait: 1.5, desc: "切换到常驻"}
+      - {action: scroll_until, template: "wish_gacha.png", direction: down,
+         swipe: [130, 700, 130, 300], search_box: [10, 100, 270, 780],
+         click: true, desc: "左侧列表下滑找心愿扭蛋并点击"}
+      # 免费未刷新时按钮会变成"扭蛋券1 抽1次"，此时必须跳过整个任务，避免消耗玩家扭蛋券。
+      - {action: detect, signal: free_draw_t3, skip_if_absent: true, desc: "无免费次数则跳过（避免消耗扭蛋券）"}
+      - {action: tap, at: [1050, 780], wait: 1.5, desc: "点击免费抽奖（已确认免费可用）"}
+      - {action: verify_popup, desc: "验证恭喜获得弹窗"}
+      - {action: dismiss_popup, desc: "关闭弹窗"}
+      - {action: back, desc: "返回扭蛋列表"}
+
+  - id: T4
+    name: "每日消费1000金币"
+    enabled: true
+    steps:
+      # 硬性每日一次：买过就写标记，当天任何路径都直接跳过。
+      # 即使"日限购"判断失误，也绝不可能重复消费（12-09 曾因判断失误买了19次）。
+      - {action: daily_guard, guard_key: "T4_buy", desc: "今日已买过则跳过（硬性防止重复消费）"}
+      - {action: tap, at: [87, 495], wait: 1.5, expect_not: at_main, desc: "主界面 → 商城"}
+      # 步骤1：点特惠商城，收起默认展开的抽屉（无校验，点击即完成）
+      - {action: navigate_until, template: "special_drawer.png",
+         search_box: [0, 60, 200, 850], threshold: 0.8, max_tries: 2,
+         desc: "点特惠商城收起默认抽屉"}
+      # 步骤2：滚动找日常商城一级项，点击展开抽屉
+      - {action: navigate_until, template: "daily_drawer.png",
+         search_box: [0, 60, 200, 850], swipe: [95, 700, 95, 300],
+         expect: daily_drawer_open, threshold: 0.75, max_tries: 4,
+         desc: "滚动找日常商城并展开抽屉"}
+      # 步骤3：点二级日常商城进入商品列表。
+      # 不强制校验 daily_shop_page（左侧菜单随展开状态上下移动、商品随账号变化，
+      # 按固定区域做页面标记不可靠）。进入与否由下一步"找蜂蜜柠檬"兜底：
+      # 找不到会自动报错并截图，不会误买其他商品。
+      - {action: navigate_until, template: "daily_sub.png",
+         search_box: [0, 60, 200, 850],
+         threshold: 0.75, max_tries: 3, desc: "点二级日常商城进入商品列表"}
+      # 蜂蜜柠檬×10 固定在商品列表第3行第3列。用纯瓶身图标模板匹配（避开
+      # "日限购 x/100"动态数字，购买后数字变化不影响识别）。
+      # 先反向滑动回顶部固定起点，再下滑最多3次；命中点即瓶身中心，可直接点。
+      # 小步慢滑：每次只滑 160px（约0.8行）+ 900ms 慢速 + 停稳0.6s 再检测，
+      # 避免一次滑太多把蜂蜜柠檬撸过头（用户反馈滚动过快未识别）。
+      # 搜索区限定第3列(x<1080)避免误匹配第4列的蜂蜜柠檬×1。
+      - {action: scroll_until, template: "honey_icon.png", direction: down,
+         swipe: [915, 560, 915, 400], search_box: [790, 60, 1080, 520],
+         threshold: 0.65, step: 3, max_scroll: 12,
+         swipe_duration: 600, post_swipe_delay: 1.0, pre_click_delay: 1.2,
+         reset_swipe: [915, 300, 915, 700], reset_count: 18,
+         click: true, double_click: true, click_offset: [0, 65],
+         gate: {signal: honey_unsold, offset: [19, 90], size: [150, 48], skip_reason: "日限购已非0/100（今日已购买），跳过以免重复消费1000金币"},
+         desc: "回顶部后小步慢滑，双击蜂蜜柠檬卡片中部；仅当'日限购0/100'才买（已购则跳过）"}
+      # 购买数量弹窗：默认数量1，点+号4次调到5（+号原图坐标 1185,326）
+      - {action: detect, signal: purchase_dialog, required: true, desc: "确认购买数量弹窗已出现"}
+      - {action: tap_repeat, at: [1185, 326], times: 4, interval: 0.45, desc: "点+号4次：1→5"}
+      - {action: tap, at: [977, 735], wait: 2.0, desc: "点确定购买(200×5=1000金币)"}
+      - {action: verify_popup, desc: "验证恭喜获得弹窗"}
+      - {action: dismiss_popup, desc: "关闭弹窗"}
+      # 购买成功后落每日标记，之后当天任何重复运行都会直接跳过
+      - {action: daily_mark, guard_key: "T4_buy", desc: "记录今日已购买"}
+
+  - id: T5
+    name: "潜力抽奖"
+    enabled: true
+    steps:
+      - {action: tap, at: [110, 875], wait: 1.5, expect_not: at_main, desc: "主界面 → 潜力"}
+      - {action: tap, at: [100, 625], wait: 1.5, desc: "左侧 → 潜力获取"}
+      # 每日只有1次免费抽（按钮显示"免费抽1次"）；免费次数用完后按钮会变成
+      # "潜力券1 抽1次"，此时必须跳过整队任务，否则会消耗玩家的潜力券道具。
+      - {action: detect, signal: free_draw, skip_if_absent: true, desc: "无免费次数则跳过（避免消耗潜力券）"}
+      - {action: tap, at: [755, 780], wait: 1.5, desc: "点击免费抽1次（已确认免费可用）"}
+      - {action: verify_popup, desc: "验证恭喜获得弹窗"}
+      - {action: dismiss_popup, desc: "关闭弹窗"}
+
+  - id: T6
+    name: "每日集训营训练"
+    enabled: true
+    steps:
+      - {action: tap, at: [1178, 654], wait: 2.0, expect_not: at_main, desc: "主界面 → 集训营（右侧大巴图标，进入场景地图）"}
+      - {action: tap, at: [1324, 806], wait: 2.0, desc: "场景地图 → 夏日集训传送门"}
+      - {action: detect, signal: camp_timer, skip_task: true, desc: "已在托管中则跳过"}
+      # 剩余次数 0/10（今日已用完）：直接跳过，避免"点托管无反应"导致步骤7报错。
+      # 模板已重裁为纯数字"0/10"：0/10=1.000 vs 10/10=0.750，阈值0.9 可区分。
+      - {action: detect, signal: camp_no_times, skip_task: true, desc: "今日次数用完(0/10)则跳过"}
+      # 点两次托管：若有未读的"托管结果"列表，第一次点会弹出列表（被 dismiss 自动关闭），
+      # 第二次点才弹出"托管说明"；若无未读结果，第一次就弹说明、第二次点在说明正文上无副作用。
+      - {action: tap, at: [1188, 744], wait: 1.8, desc: "点托管（有未读托管结果时会先弹出结果列表，自动关闭）"}
+      - {action: tap, at: [1188, 744], wait: 1.8, desc: "再次点托管（结果已清，弹出托管说明）"}
+      - {action: tap, at: [922, 631], wait: 1.5, desc: "托管说明弹窗 → 开始托管"}
+      - {action: detect, signal: camp_timer, required: true, wait_until: 10, desc: "验证托管计时出现（最多等10秒，托管面板有延迟）"}
+
+  - id: T7
+    name: "活动奖励领取（每日/成长/快捷）"
+    enabled: true
+    steps:
+      # 小助手整体位于 (1415~1548, 807~889)，中心约 (1480,855)。
+      # 原先点 1520 偏右到图标边缘，实测点不进（12-10 连续失败 3 次），改正中。
+      - {action: tap, at: [1480, 858], wait: 2.4, expect_not: at_main, desc: "主界面右下'小助手' → 任务页"}
+      - {action: detect, signal: task_page, required: true, desc: "确认进入小助手任务页"}
+      # ===== 子任务1：每日任务 =====
+      # 按需求：找二级前先把一级"任务"抽屉收起再重新展开。
+      # 这里用"点击→检测二级是否出现"驱动（点击一次展开态会先收起，再点才展开），
+      # 不再盲点两次——盲点会因初始状态不同而点反，导致二级菜单消失、后续点空。
+      - {action: navigate_until, template: task_menu.png, search_box: [0, 150, 260, 270],
+         click: true, expect: task_sub_daily, threshold: 0.8, max_tries: 3,
+         swipe: null, desc: "点一级'任务'：先收后展，直到二级菜单真正出现"}
+      - {action: tap, at: [140, 298], wait: 1.0, desc: "点二级'每日任务'"}
+      - {action: tap_if, signal: claim_text, at: [1173, 341], no_dismiss: true, desc: "每日任务：有'一键领取'则点"}
+      - {action: check_popup, desc: "每日任务完成标志（恭喜获得；已领则不弹）"}
+      # ===== 子任务2：成长任务 =====
+      # 同上：点一次收起，再由 navigate_until 保证真正展开
+      - {action: tap, at: [131, 199], wait: 0.8, desc: "点一级'任务'先收起（重置抽屉状态）"}
+      - {action: navigate_until, template: task_menu.png, search_box: [0, 150, 260, 270],
+         click: true, expect: task_sub_daily, threshold: 0.8, max_tries: 3,
+         swipe: null, desc: "点一级'任务'展开，直到二级菜单真正出现"}
+      - {action: tap, at: [140, 376], wait: 1.0, desc: "点二级'成长任务'"}
+      - {action: tap_if, signal: claim_growth, at: [1173, 341], no_dismiss: true, desc: "成长任务：有'一键领取'则点（按钮样式不同）"}
+      - {action: check_popup, desc: "成长任务完成标志"}
+      # ===== 子任务3：快捷领奖（独立一级菜单） =====
+      - {action: tap, at: [140, 560], wait: 1.0, desc: "点一级'快捷领奖'"}
+      - {action: tap_if, signal: claim_text, at: [1173, 142], no_dismiss: true, desc: "快捷领奖：有'一键领取'则点（位于页面顶部）"}
+      - {action: check_popup, desc: "快捷领奖完成标志"}
+      # 领完按要求停在任务页，不返回主界面
+
+state:
+  file: "state/progress.json"
+  screenshot_on_error: true
+  screenshot_dir: "logs"
+  debug_shots: true          # 验证期：每步前后截图归档到 logs/steps/（上线可关）
+  # 未知/异常画面采集（复盘补素材）：logs/unknown/<account>/<日期>/ + index.jsonl
+  unknown_keep_days: 7       # 自动清理超过 N 天的复盘素材

@@ -1,0 +1,11 @@
+# 运行产物（体积大、每次运行都变）
+__pycache__/
+*.py[cod]
+logs/
+state/
+
+# 敏感文件：账号密码明文，禁止入库
+accounts.yaml
+
+# 本地调试日志
+*.log

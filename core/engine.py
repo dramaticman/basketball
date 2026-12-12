@@ -1,0 +1,741 @@
+"""任务引擎：原子步骤执行、弹窗守门、界面断言、重试、断点、异常。
+
+设计原则：
+  1) 每步 = 前置清场 + 动作 + 后置断言，失败可恢复
+  2) 弹窗登记表驱动：每个弹窗配识别信号 + 关闭方式，循环清场
+  3) 陌生弹窗：检测到可疑面板但登记表未命中 → 抛异常截图，不硬闯
+  4) 界面断言：expect_not / expect 校验步骤后界面，防止在错误界面乱点
+  5) 掉线/公告/活动到期 → 抛异常；断点续跑按日期重置
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import random
+import time
+from datetime import date
+from pathlib import Path
+
+from .adb import ADB, ADBError
+from .collector import Collector
+from .image import (
+    Image, decode_png, load_png, region_matches, template_match,
+    green_ratio, mean_brightness,
+)
+
+
+class GameAborted(RuntimeError):
+    """任务异常中止（掉线/公告/活动到期/陌生弹窗/超出重试）。"""
+
+
+class TaskSkipped(RuntimeError):
+    """任务前置条件不满足，安全跳过（如"今日已购买，无需再买"）。不算失败。"""
+
+
+class StepResult:
+    def __init__(self, ok: bool, reason: str = ""):
+        self.ok = ok
+        self.reason = reason
+
+
+class Engine:
+    def __init__(self, adb: ADB, cfg: dict, base_dir: Path):
+        self.adb = adb
+        self.cfg = cfg
+        self.base_dir = base_dir
+        self.runtime = cfg["runtime"]
+        self.common = cfg["common"]
+        self.signals = cfg["signals"]
+        self.popup_cfg = cfg.get("popups", {})
+        self.popup_items = self.popup_cfg.get("items", [])
+        self.templates_dir = base_dir / "templates"
+        # 账号标识：优先 config/命令行（--account），否则从 serial 派生。
+        # 断点、每日标记、复盘素材都必须按账号隔离——否则换号后 B 号会被 A 号的
+        # "今日已完成" 断点整体跳过，或复用 A 号的"已购买"标记而不买。
+        dev = cfg["device"]
+        self.account = (
+            dev.get("account")
+            or str(dev.get("serial", "default")).replace(":", "_").replace(".", "_")
+        )
+        state_dir = base_dir / "state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        self.state_path = state_dir / f"progress_{self.account}.json"
+        self.log = logging.getLogger("engine")
+        self._template_cache: dict[str, Image] = {}
+        self._popup_count = 0
+        # 验证期：每步执行前后自动截图归档（同进程顺序截图，不会与他人抢 ADB）
+        self.debug_shots = bool(cfg.get("state", {}).get("debug_shots", False))
+        self.shots_dir = base_dir / "logs" / "steps"
+        self._shot_seq = 0
+        # 未知/异常画面采集（按账号隔离，供复盘补素材）
+        self.collector = Collector(
+            base_dir / "logs" / "unknown",
+            self.account,
+            keep_days=int(cfg.get("state", {}).get("unknown_keep_days", 7)),
+            low_score=float(cfg.get("vision", {}).get("low_score", 0.6)),
+        )
+        self._last_png: bytes | None = None
+        self._ctx = {"task": "", "step": ""}
+
+    def save_step_shot(self, tag: str) -> None:
+        if not self.debug_shots:
+            return
+        self.shots_dir.mkdir(parents=True, exist_ok=True)
+        self._shot_seq += 1
+        name = f"{self._shot_seq:04d}_{tag}_{int(time.time())}.png"
+        try:
+            self.adb.screenshot_to(self.shots_dir / name)
+        except Exception as exc:  # noqa: BLE001
+            self.log.debug("步骤截图失败: %s", exc)
+
+    # ---------- 截图与检测 ----------
+
+    def shot(self) -> Image:
+        data = self.adb.screenshot()
+        self._last_png = data  # 供采集器落盘，避免二次截图
+        return decode_png(data)
+
+    def check_signal(self, img: Image, name: str, box: tuple | None = None) -> bool:
+        sig = self.signals.get(name)
+        if not sig:
+            self.log.warning("未定义信号: %s", name)
+            return False
+        return self._check(img, sig, box)
+
+    def _check(self, img: Image, sig: dict, box: tuple | None = None) -> bool:
+        kind = sig.get("kind", "color")
+        # box 可被调用方覆盖（scroll_until 的 gate 需要按目标相对位置动态框区域）
+        box = tuple(box) if box else tuple(sig["box"])
+
+        if kind == "green":
+            return green_ratio(img, box, int(sig.get("dominance", 15))) >= float(sig["min_ratio"])
+        if kind == "template":
+            hit = template_match(
+                img,
+                self.load_template(sig["template"]),
+                threshold=float(sig.get("threshold", 0.9)),
+                step=int(sig.get("step", 2)),
+                search_box=box,
+            )
+            return hit is not None
+        if kind == "brightness_below":
+            return mean_brightness(img, box) <= float(sig["max"])
+        if kind == "brightness_above":
+            return mean_brightness(img, box) >= float(sig["min"])
+        if kind == "composite":
+            op = sig.get("op", "all")
+            checks = [self._check(img, sub) for sub in sig.get("all", [])]
+            return all(checks) if op == "all" else any(checks)
+        return region_matches(
+            img,
+            box,
+            tuple(sig["color"]),
+            int(sig.get("tolerance", 45)),
+            float(sig.get("min_ratio", 0.35)),
+        )
+
+    def load_template(self, name: str) -> Image:
+        if name not in self._template_cache:
+            path = self.templates_dir / name
+            if not path.exists():
+                raise GameAborted(f"缺少模板图片: {path}")
+            self._template_cache[name] = load_png(path)
+        return self._template_cache[name]
+
+    # ---------- 弹窗守门（登记表驱动） ----------
+
+    def find_popup(self, img: Image, skip: set[str] | None = None) -> dict | None:
+        """按登记表顺序识别弹窗，返回第一个命中且未被跳过的条目。"""
+        skip = skip or set()
+        for item in self.popup_items:
+            signal = item.get("signal")
+            if not signal or item.get("id") in skip:
+                continue
+            if self.check_signal(img, signal):
+                return item
+        return None
+
+    def has_unknown_popup(self, img: Image, confirm: bool = True) -> bool:
+        """陌生弹窗兜底：中央大面板整体高亮，且登记表未命中。
+
+        confirm=True 时命中后隔 0.6s 再拍一张复检，两次都命中才算——
+        避免点击瞬间的白色过渡画面被误判为陌生弹窗（T4 进商城曾因此误报中止）。
+        """
+        detect = self.popup_cfg.get("unknown_detect")
+        if not detect:
+            return False
+        if self.find_popup(img) is not None:
+            return False
+        # 已知的浅色业务页面（如小助手任务页）不能被亮面兜底误判成陌生弹窗，
+        # 否则各任务的 clean 会把整页当成弹窗去"关闭"，把正常页面点乱。
+        for sig in self.popup_cfg.get("unknown_ignore") or []:
+            if self.check_signal(img, sig):
+                return False
+        if not self._check(img, detect):
+            return False
+        if not confirm:
+            return True
+        time.sleep(0.6)
+        img2 = self.shot()
+        if self.find_popup(img2) is not None:
+            return False
+        return self._check(img2, detect)
+
+    def _close_one(self, img: Image, item: dict) -> bool:
+        """按登记规则关闭一个弹窗，返回是否真正执行了关闭动作。"""
+        close = item.get("close")
+        if not close:
+            return False
+        ctype = close.get("type", "tap")
+        if ctype == "back":
+            self.adb.tap(*self.common["back_button"])
+            label = "返回键"
+        elif ctype == "sequence":
+            # 多步关闭：如活动弹窗"先勾今日不再提示，再点关闭"
+            pts = close.get("steps") or []
+            if not pts:
+                return False
+            for pt in pts:
+                self.adb.tap(int(pt[0]), int(pt[1]))
+                time.sleep(float(close.get("interval", 0.6)))
+            label = "顺序点 " + " -> ".join(str(p) for p in pts)
+        else:
+            at = close.get("at")
+            if not at:
+                return False
+            self.adb.tap(int(at[0]), int(at[1]))
+            label = f"点 {at}"
+        self._popup_count += 1
+        self.log.info("关闭弹窗 [%s] %s（%s）", item.get("id"), item.get("desc", ""), label)
+        time.sleep(self.runtime["popup_delay"] + random.uniform(0, self.runtime["human_jitter"]))
+        return True
+
+    # ---------- 每日守卫（防重复消费的硬保险） ----------
+
+    def _guard_path(self, key: str) -> Path:
+        # 必须按账号隔离：换号后同一 key 不能串用。
+        # 否则 A 号今天买过，B 号会被误判"已买"而跳过（或反过来）。
+        return self.base_dir / "state" / f"guard_{self.collector.account}_{key}.json"
+
+    def daily_guard_check(self, key: str) -> bool:
+        """今日是否已执行过该动作（跨进程持久化）。"""
+        p = self._guard_path(key)
+        if not p.exists():
+            return False
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            return d.get("date") == date.today().isoformat() and bool(d.get("done"))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def daily_guard_set(self, key: str) -> None:
+        p = self._guard_path(key)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(
+            json.dumps({"date": date.today().isoformat(), "done": True}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    def _try_safe_close(self) -> bool:
+        """通用安全关闭：对未登记弹窗依次尝试 X/备用X/底部继续/返回键。
+
+        只用"不会进入游戏内容"的点位，每一步后复检是否已离开陌生弹窗；
+        任意一步成功后立即返回 True。全部失败返回 False（由调用方中止）。
+        """
+        steps = (self.popup_cfg.get("safe_close") or {}).get("steps") or []
+        for st in steps:
+            try:
+                if st.get("type") == "back":
+                    self.adb.tap(*self.common["back_button"])
+                    label = "返回键"
+                else:
+                    at = st.get("at")
+                    if not at:
+                        continue
+                    self.adb.tap(int(at[0]), int(at[1]))
+                    label = f"点{at}"
+                time.sleep(float(st.get("wait", 1.2)))
+                self.log.info("通用关闭尝试: %s", label)
+                img = self.shot()
+                still = self.has_unknown_popup(img, confirm=False) or self.find_popup(img) is not None
+                if not still:
+                    self.log.info("通用关闭成功: %s", label)
+                    return True
+            except ADBError as exc:
+                self.log.debug("通用关闭步骤异常(%s): %s", st, exc)
+        return False
+
+    def dismiss_popups(
+        self,
+        max_count: int = 8,
+        require: bool = False,
+        keep: set[str] | None = None,
+    ) -> None:
+        """循环扫描并关闭登记表里所有可自动关闭的弹窗。
+
+        - auto_close=false 的弹窗（如购买弹窗）保留给任务流程处理
+        - keep: 本次例外保留的弹窗 id 集合（如签到未关完时保留本体）
+        - 检测到陌生弹窗 → 按 unknown_policy 处理（abort=抛异常）
+        """
+        keep = keep or set()
+        for _ in range(max_count):
+            img = self.shot()
+            # 异地登录强制下线：立即中止，绝不点"重新登录"。
+            # 该提示常盖在恭喜/奖励弹窗之上，若继续按常规点关闭会点在提示框上形成死循环。
+            if self.check_signal(img, "login_kicked"):
+                raise GameAborted(
+                    "检测到'账号其它地方登录'：该账号已在其他设备登录，脚本已停止。"
+                    "请先在其它设备退出游戏、本机重新登录后再运行。"
+                )
+            item = self.find_popup(img, skip=keep)
+            if item is None:
+                if self.has_unknown_popup(img):
+                    self._collect(img, "unknown_popup")
+                    policy = self.popup_cfg.get("unknown_policy", "abort")
+                    if policy == "safe_close":
+                        # 先尝试通用安全关闭；成功则重新扫描，失败才中止
+                        if self._try_safe_close():
+                            continue
+                        raise GameAborted(
+                            "陌生弹窗通用关闭失败，已停止（截图已存档，可据此补登记）"
+                        )
+                    if policy == "abort":
+                        raise GameAborted("检测到未登记的陌生弹窗，已停止（避免误操作）")
+                    self.log.warning("检测到陌生弹窗，按配置忽略")
+                if require and self._popup_count == 0:
+                    raise GameAborted("未检测到预期的弹窗")
+                return
+            if item.get("id") in keep:
+                if require:
+                    self._popup_count += 1
+                return
+            if item.get("abort", False):
+                raise GameAborted(f"遇到需人工处理的弹窗：{item.get('desc', item['id'])}")
+            if not item.get("auto_close", True):
+                # 任务流程需要的弹窗：保留，不参与清场
+                if require:
+                    self._popup_count += 1
+                return
+            if not self._close_one(img, item):
+                break
+
+        final = self.shot()
+        kept = [p for p in self.popup_items if p.get("id") in keep and self.check_signal(final, p["signal"])]
+        if not kept and self.find_popup(final) is None and not self.has_unknown_popup(final):
+            return
+        raise GameAborted(f"弹窗超过 {max_count} 次仍未关闭，疑似界面异常")
+
+    def close_popup(self, popup_id: str) -> None:
+        """显式关闭指定弹窗（用于任务流程中的额外关闭步骤）。"""
+        for item in self.popup_items:
+            if item.get("id") == popup_id:
+                img = self.shot()
+                if self.check_signal(img, item["signal"]):
+                    self._close_one(img, item)
+                    self.dismiss_popups()
+                    return
+                self.log.debug("弹窗 %s 当前未出现，无需关闭", popup_id)
+                return
+        raise GameAborted(f"弹窗登记表中没有: {popup_id}")
+
+    # ---------- 基础动作 ----------
+
+    def tap(self, at: list[int], wait: float | None = None) -> None:
+        x, y = at
+        self.adb.tap(x, y)
+        delay = wait if wait is not None else self.runtime["action_delay"]
+        time.sleep(delay + random.uniform(0, self.runtime["human_jitter"]))
+
+    def swipe(self, coords: list[int], duration_ms: int | None = None) -> None:
+        # 兼容 4 元素 [x1,y1,x2,y2] 与 5 元素 [x1,y1,x2,y2,duration] 两种写法
+        if duration_ms is None and len(coords) >= 5:
+            duration_ms = int(coords[4])
+        self.adb.swipe(coords[0], coords[1], coords[2], coords[3],
+                       duration_ms or self.runtime["scroll_duration_ms"])
+        time.sleep(self.runtime["action_delay"])
+
+    def back(self) -> None:
+        self.tap(self.common["back_button"], wait=self.runtime["page_delay"])
+
+    def ensure_main(self, max_back: int = 8) -> None:
+        """确保回到主界面：先清场，再逐级返回直到主界面特征出现。
+
+        主界面判定为双条件：底部菜单栏模板命中 + 无任何登记表弹窗。
+        这样签到弹窗（底部菜单栏仍可见）不会被误判为主界面。
+        """
+        self.dismiss_popups(max_count=8)
+        for i in range(max_back):
+            img = self.shot()
+            if self.check_signal(img, "at_main") and self.find_popup(img) is None:
+                self.log.debug("已在主界面")
+                return
+            item = self.find_popup(img)
+            if item and item.get("abort", False):
+                raise GameAborted(f"遇到需人工处理的弹窗：{item.get('desc', item['id'])}")
+            if item and item.get("auto_close", True):
+                self._close_one(img, item)
+                continue
+            if self.has_unknown_popup(img):
+                raise GameAborted("返回主界面途中遇到陌生弹窗，已停止")
+            self.back()
+            self.dismiss_popups(max_count=3)
+        raise GameAborted(f"返回 {max_back} 次仍未到主界面，可能卡在异常页面")
+
+    # ---------- 界面断言 ----------
+
+    def assert_view(self, step: dict) -> None:
+        """校验步骤后的界面状态，防止在错误界面继续乱点。"""
+        expect_not = step.get("expect_not")
+        expect = step.get("expect")
+        if not expect_not and not expect:
+            return
+        time.sleep(0.3)
+        img = self.shot()
+        if expect_not and self.check_signal(img, expect_not):
+            raise GameAborted(f"界面断言失败：仍在「{expect_not}」，可能被弹窗挡住或点击未生效")
+        if expect and not self.check_signal(img, expect):
+            raise GameAborted(f"界面断言失败：未出现「{expect}」")
+
+    # ---------- 复合动作 ----------
+
+    def scroll_until(self, step: dict) -> bool:
+        """持续下滑直到模板匹配成功并点击。找不到抛异常（不无限下滑）。
+
+        reset_swipe: 搜索前先反向滑动 N 次回到列表顶部，保证起点固定，
+        避免上次残留滚动位置导致把目标滑过头。
+        """
+        tpl = self.load_template(step["template"])
+        box = tuple(step.get("search_box", (0, 0, 1600, 900)))
+        swipe = step["swipe"]
+        threshold = float(step.get("threshold", self.cfg.get("vision", {}).get("threshold", 0.88)))
+        max_scroll = int(step.get("max_scroll", self.runtime["max_scroll"]))
+        match_step = int(step.get("step", 2))
+        swipe_dur = step.get("swipe_duration")  # 单步滑动时长(ms)，越长越慢越不易滑过头
+        post_delay = float(step.get("post_swipe_delay", 0.35))  # 滑动后等列表停稳再检测
+
+        # 先回到列表顶部（固定起点）
+        reset_swipe = step.get("reset_swipe")
+        if reset_swipe:
+            n = int(step.get("reset_count", 12))
+            self.log.debug("搜索前回顶部：反向滑动 %d 次", n)
+            for _ in range(n):
+                self.swipe(reset_swipe)
+            time.sleep(0.5)
+
+        for i in range(max_scroll + 1):
+            img = self.shot()
+            hit = template_match(img, tpl, threshold=threshold, step=match_step, search_box=box)
+            if hit:
+                self.log.info("模板匹配成功: %s @ %s score=%.3f", step["template"], hit[:2], hit[2])
+                # gate：命中目标后还需满足额外条件才允许点击。
+                # 典型用途：找到"蜂蜜柠檬×10"后，确认"日限购: 0/100"才买；
+                # 已买过（如 5/100）则跳过整个任务，避免重复消费金币。
+                gate = step.get("gate")
+                if gate:
+                    off = gate.get("offset", [0, 0])
+                    gw, gh = gate.get("size", [140, 44])
+                    gcx, gcy = int(hit[0] + off[0]), int(hit[1] + off[1])
+                    gbox = (gcx - gw // 2, gcy - gh // 2, gcx + gw // 2, gcy + gh // 2)
+                    ok = self.check_signal(img, gate["signal"], box=gbox)
+                    self.log.info("gate %s @ %s => %s", gate["signal"], gbox, ok)
+                    if not ok:
+                        raise TaskSkipped(
+                            gate.get("skip_reason", "前置条件不满足，跳过任务")
+                        )
+                if step.get("click", True):
+                    # 命中后等列表惯性完全停稳再点，否则 tap 会被游戏当成"停止滚动"而丢失
+                    pre_click = float(step.get("pre_click_delay", 0.0))
+                    if pre_click > 0:
+                        time.sleep(pre_click)
+                    # click_offset: 模板中心 -> 实际点击点的偏移，用于模板比卡片大时点到图标区
+                    off = step.get("click_offset", [0, 0])
+                    pos = [hit[0] + int(off[0]), hit[1] + int(off[1])]
+                    if step.get("double_click"):
+                        # 商城商品需双击打开购买窗；必须用底层 adb.tap 连点（不带 0.8s 等待），
+                        # 否则两次点击间隔过大会被当成两次单击而无效。
+                        self.adb.tap(pos[0], pos[1])
+                        time.sleep(float(step.get("double_click_interval", 0.12)))
+                        self.adb.tap(pos[0], pos[1])
+                        time.sleep(self.runtime["page_delay"])
+                    else:
+                        self.tap(pos, wait=self.runtime["page_delay"])
+                return True
+            if i < max_scroll:
+                self.swipe(swipe, int(swipe_dur) if swipe_dur else None)
+                self.log.debug("下滑 %d/%d", i + 1, max_scroll)
+                time.sleep(post_delay)  # 等惯性滚动停稳，避免误判/滑过头
+
+        raise GameAborted(
+            f"下滑 {max_scroll} 次仍未找到模板 {step['template']}，可能活动已到期或界面变化"
+        )
+
+    def navigate_until(self, step: dict) -> bool:
+        """导航闭环：滚动找模板→点击→校验到达信号；没到就重找重试。
+
+        解决抽屉菜单点击后重排/滚动导致的位置偏移问题。
+        - template: 要找并点击的菜单项模板
+        - search_box: 模板搜索区域
+        - swipe: 找不到时的滚动坐标
+        - expect: 点击后应出现的信号（判定导航成功）
+        """
+        tpl = self.load_template(step["template"])
+        box = tuple(step.get("search_box", (0, 0, 1600, 900)))
+        swipe = step.get("swipe")
+        expect = step.get("expect")
+        threshold = float(step.get("threshold", 0.85))
+        max_scroll = int(step.get("max_scroll", self.runtime["max_scroll"]))
+        max_tries = int(step.get("max_tries", 3))
+
+        for attempt in range(1, max_tries + 1):
+            # 1) 滚动寻找目标项
+            hit = None
+            for i in range(max_scroll + 1):
+                img = self.shot()
+                hit = template_match(img, tpl, threshold=threshold, step=2, search_box=box)
+                if hit:
+                    self.log.info("导航目标命中: %s @ %s (第%d次尝试)", step["template"], hit[:2], attempt)
+                    break
+                if i < max_scroll and swipe:
+                    self.swipe(swipe)
+                    self.log.debug("导航滚动 %d/%d", i + 1, max_scroll)
+
+            if not hit:
+                raise GameAborted(f"导航失败：滚动 {max_scroll} 次仍未找到 {step['template']}")
+
+            # 2) 点击目标
+            self.tap([hit[0], hit[1]], wait=self.runtime["page_delay"])
+            self.dismiss_popups()
+
+            # 3) 校验是否到达预期界面
+            if not expect:
+                return True
+            time.sleep(0.3)
+            if self.check_signal(self.shot(), expect):
+                self.log.info("导航到达预期界面: %s", expect)
+                return True
+
+            self.log.warning("点击后未到达 %s，第%d/%d次重试", expect, attempt, max_tries)
+            time.sleep(self.runtime["retry_backoff"] * attempt)
+
+        raise GameAborted(f"导航失败：点击 {step['template']} {max_tries} 次仍未到达 {expect}")
+
+    # ---------- 步骤执行 ----------
+
+    def execute_step(self, step: dict) -> StepResult:
+        action = step["action"]
+        desc = step.get("desc", action)
+
+        if action == "tap":
+            self.tap(step["at"], step.get("wait"))
+            if step.get("no_dismiss"):
+                # 不清场：保留点击后出现的弹窗，交给后续 verify/dismiss 步骤处理
+                pass
+            else:
+                keep = {step["keep_popup"]} if step.get("keep_popup") else None
+                self.dismiss_popups(keep=keep)
+
+        elif action == "tap_if":
+            img = self.shot()
+            if self.check_signal(img, step["signal"]):
+                self.log.info("条件命中，点击: %s", desc)
+                self.tap(step["at"], step.get("wait"))
+            else:
+                self.log.info("条件未命中，跳过: %s", desc)
+            # no_dismiss：保留点击后弹出的"恭喜获得"，交给后续 check_popup 当完成标志
+            if not step.get("no_dismiss", False):
+                self.dismiss_popups()
+
+        elif action == "tap_repeat":
+            # 同一坐标重复点击 N 次（如购买弹窗点+号调数量）
+            times = int(step.get("times", 1))
+            interval = float(step.get("interval", 0.4))
+            self.log.info("重复点击 %d 次 @ %s: %s", times, step["at"], desc)
+            for _ in range(times):
+                self.adb.tap(*step["at"])
+                time.sleep(interval)
+            time.sleep(self.runtime["human_jitter"])
+
+        elif action == "swipe":
+            self.swipe(step["swipe"])
+
+        elif action == "detect":
+            img = self.shot()
+            hit = self.check_signal(img, step["signal"])
+            # wait_until：先给目标出现的宽限时间（如托管刚启动、计时面板有延迟），
+            # 等待后再做 required/skip 判定，避免过早误判失败。
+            if not hit and step.get("wait_until"):
+                deadline = time.time() + float(step["wait_until"])
+                while time.time() < deadline:
+                    time.sleep(0.4)
+                    if self.check_signal(self.shot(), step["signal"]):
+                        hit = True
+                        break
+            if step.get("required") and not hit:
+                self._collect_detect_miss(img, step["signal"])
+                raise GameAborted(f"必需信号未出现: {step['signal']} ({desc})")
+            if step.get("skip_task") and hit:
+                return StepResult(False, f"已完成，跳过任务: {desc}")
+            # skip_if_absent: 目标不存在时跳过任务（用于"有签到弹窗才签到"这类场景）
+            if step.get("skip_if_absent") and not hit:
+                return StepResult(False, f"未检测到目标，跳过任务: {desc}")
+
+        elif action == "check_popup":
+            # 完成标志检测：出现"恭喜获得"即确认成功并关闭；没出现（已领过）则继续，不判失败。
+            # 只认"恭喜获得"横幅，不校验具体奖励——奖励每次不同。
+            signal = step.get("signal", "popup_congrats")
+            img = self.shot()
+            if self.check_signal(img, signal):
+                self.log.info("完成标志已确认(%s): %s", signal, desc)
+                self.dismiss_popups(require=True)
+            else:
+                self.log.info("未见完成标志（判定为已领取）: %s", desc)
+
+        elif action == "verify_popup":
+            if step.get("optional", False):
+                # 可选弹窗：没出现不算失败，返回 false 让任务安全跳过
+                img = self.shot()
+                if not self.check_signal(img, "popup_congrats"):
+                    self.log.info("未出现可选弹窗，任务安全跳过: %s", desc)
+                    return StepResult(False, f"未出现可选弹窗，跳过: {desc}")
+            self.dismiss_popups(require=True)
+
+        elif action == "dismiss_popup":
+            self.dismiss_popups()
+
+        elif action == "close_popup":
+            self.close_popup(step["popup"])
+
+        elif action == "scroll_until":
+            self.scroll_until(step)
+            self.dismiss_popups()
+
+        elif action == "navigate_until":
+            self.navigate_until(step)
+            self.dismiss_popups()
+
+        elif action == "back":
+            self.back()
+
+        elif action == "daily_guard":
+            # 硬性每日一次限制：即使界面判断失误，也绝不重复消费
+            key = step.get("guard_key", desc)
+            if self.daily_guard_check(key):
+                raise TaskSkipped(f"今日已执行过（{key}），跳过以免重复消费")
+            self.log.info("每日守卫通过: %s（今日尚未执行）", key)
+
+        elif action == "daily_mark":
+            key = step.get("guard_key", desc)
+            self.daily_guard_set(key)
+            self.log.info("已写入每日执行标记: %s", key)
+
+        else:
+            raise GameAborted(f"未知动作: {action}")
+
+        self.assert_view(step)
+        return StepResult(True)
+
+    def run_task(self, task: dict) -> bool:
+        """执行单个任务，返回是否真正执行（false=跳过）。"""
+        tid, name = task["id"], task["name"]
+        if not task.get("enabled", True):
+            self.log.info("[%s] %s 已禁用，跳过", tid, name)
+            return False
+
+        self.log.info("[%s] 开始: %s", tid, name)
+        self._popup_count = 0
+        self._ctx = {"task": tid, "step": ""}
+        for idx, step in enumerate(task["steps"], 1):
+            self._ctx["step"] = idx
+            self.save_step_shot(f"{tid}_s{idx:02d}_{step['action']}_pre")
+            for attempt in range(1, self.runtime["max_retry"] + 1):
+                try:
+                    self.adb.check_foreground(self.cfg["device"]["package"])
+                    result = self.execute_step(step)
+                    if not result.ok:
+                        self.log.info("[%s] %s", tid, result.reason)
+                        return False
+                    break
+                except TaskSkipped as exc:
+                    # 前置条件不满足（如今日已购买），安全跳过，不算失败
+                    self.log.info("[%s] 已完成，跳过任务: %s", tid, exc)
+                    return False
+                except (ADBError, GameAborted) as exc:
+                    if attempt == self.runtime["max_retry"]:
+                        self.save_error_screenshot(tid, idx)
+                        raise GameAborted(f"[{tid}] 步骤{idx}失败: {step.get('desc')} -> {exc}") from exc
+                    delay = self.runtime["retry_backoff"] * attempt
+                    self.log.warning("[%s] 步骤%d失败(%s)，%.1fs后重试", tid, idx, exc, delay)
+                    time.sleep(delay)
+            self.save_step_shot(f"{tid}_s{idx:02d}_{step['action']}_post")
+        self.log.info("[%s] 完成: %s", tid, name)
+        return True
+
+    # ---------- 断点与异常 ----------
+
+    def load_progress(self) -> dict:
+        if not self.state_path.exists():
+            return {"date": date.today().isoformat(), "done": []}
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return {"date": date.today().isoformat(), "done": []}
+        if data.get("date") != date.today().isoformat():
+            return {"date": date.today().isoformat(), "done": []}
+        return data
+
+    def save_progress(self, task_id: str) -> None:
+        data = self.load_progress()
+        if task_id not in data["done"]:
+            data["done"].append(task_id)
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.state_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # ---------- 复盘素材采集 ----------
+
+    def _collect(self, img: Image, reason: str, signal: str = "",
+                 score: float | None = None, threshold: float | None = None) -> None:
+        """把可疑/失败画面存档，供事后复盘补素材（采集失败绝不影响主流程）。"""
+        try:
+            p = self.collector.capture(
+                img, self._last_png, reason=reason,
+                task=self._ctx.get("task", ""), step=str(self._ctx.get("step", "")),
+                signal=signal, score=score, threshold=threshold,
+            )
+            if p:
+                self.log.info("已采集待复盘画面: %s", p)
+        except Exception as exc:  # noqa: BLE001
+            self.log.debug("采集待复盘画面失败: %s", exc)
+
+    def _collect_detect_miss(self, img: Image, signal_name: str) -> None:
+        """必需信号缺失时补算一次分数（含"擦线"），连同截图一并存档。"""
+        sig = self.signals.get(signal_name) or {}
+        score = None
+        if sig.get("kind") == "template":
+            try:
+                tpl = self.load_template(sig["template"])
+                best = template_match(
+                    img, tpl, threshold=-1,
+                    step=int(sig.get("step", 2)),
+                    search_box=tuple(sig["box"]),
+                )
+                score = best[2] if best else None
+            except Exception:  # noqa: BLE001
+                pass
+        self._collect(img, "required_missing", signal=signal_name,
+                      score=score, threshold=sig.get("threshold"))
+
+    def save_error_screenshot(self, tag: str, step: int) -> None:
+        if not self.cfg["state"].get("screenshot_on_error", True):
+            return
+        d = self.base_dir / self.cfg["state"]["screenshot_dir"]
+        d.mkdir(parents=True, exist_ok=True)
+        name = f"error_{tag}_step{step}_{int(time.time())}.png"
+        try:
+            data = self.adb.screenshot()
+            (d / name).write_bytes(data)
+            self.log.error("异常截图已保存: %s", d / name)
+            self._last_png = data
+            self._collect(decode_png(data), "task_failed")
+        except ADBError as exc:
+            self.log.error("异常截图保存失败: %s", exc)
