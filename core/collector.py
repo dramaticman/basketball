@@ -97,13 +97,19 @@ class Collector:
                 return None
         self._seen[key] = (h, now)
 
-        if png_bytes is None:
-            return None  # 没有原始 PNG 就不落盘（避免再截一次图拖慢流程）
+        if png_bytes is None and img is None:
+            return None
 
         try:
             d = self._day_dir()
             fname = f"{int(now)}_{task or 'NA'}_s{step or 'NA'}_{reason}.png"
-            (d / fname).write_bytes(png_bytes)
+            if png_bytes is not None:
+                (d / fname).write_bytes(png_bytes)
+            else:
+                # raw 截图路径下没有 PNG 原文，就地编码（复盘场景少，编码开销可接受）
+                from .image import save_png
+
+                save_png(img, d / fname)
             rec = {
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "account": self.account,

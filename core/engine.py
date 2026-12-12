@@ -20,7 +20,7 @@ from pathlib import Path
 from .adb import ADB, ADBError
 from .collector import Collector
 from .image import (
-    Image, decode_png, load_png, region_matches, template_match,
+    Image, decode_png, decode_raw, load_png, region_matches, template_match,
     green_ratio, mean_brightness,
 )
 
@@ -66,6 +66,8 @@ class Engine:
         self._popup_count = 0
         # 验证期：每步执行前后自动截图归档（同进程顺序截图，不会与他人抢 ADB）
         self.debug_shots = bool(cfg.get("state", {}).get("debug_shots", False))
+        # raw 截图开关（默认开）；无 numpy 时 decode_raw 返回 None 自动退回 PNG
+        self.use_raw = bool(cfg.get("vision", {}).get("raw_screenshot", True))
         self.shots_dir = base_dir / "logs" / "steps"
         self._shot_seq = 0
         # 未知/异常画面采集（按账号隔离，供复盘补素材）
@@ -92,6 +94,13 @@ class Engine:
     # ---------- 截图与检测 ----------
 
     def shot(self) -> Image:
+        # raw 截图优先：PNG 解码是纯 Python 实现，实测 1.8s/张，是单号耗时的大头。
+        # 拿不到 raw（无 numpy / 格式不符）再退回 PNG，行为不变。
+        if self.use_raw:
+            img = decode_raw(self.adb.screenshot_raw())
+            if img is not None:
+                self._last_png = None
+                return img
         data = self.adb.screenshot()
         self._last_png = data  # 供采集器落盘，避免二次截图
         return decode_png(data)

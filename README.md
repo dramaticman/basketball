@@ -174,7 +174,66 @@ logs/unknown/<account>/<日期>/
 
 ---
 
-## 换电脑 / 新环境适配
+## 多开（多账号并行）
+
+单个实例同一时刻只能登一个号，所以多开 = 每个实例一个 worker 常驻，从队列里不断取号。
+
+```bash
+python tools/setup_instances.py --count 3   # 建实例 + 统一 1600x900/dpi240 + 下行 2C/2G/30fps + 机型指纹
+python tools/import_accounts.py a.csv      # 批量导入账号（csv/txt，去重，自动备份）
+python run_all.py --no-launch              # 正式跑（模拟器已开好）
+python run_all.py                          # 正式跑（自动开实例并拉起游戏）
+python run_all.py --status                 # 今日进度
+```
+
+### 配置
+```yaml
+instances:                       # 几开就写几项；adb 端口自动发现，不用手填
+  - { id: inst0, muum_index: 0 }
+  - { id: inst1, muum_index: 1 }
+max_parallel: 3                  # 同时跑几个实例
+```
+
+`MuMuManager info -v all` 是端口的唯一可靠来源——本机 0 号实例实际是 **16384**，
+配置文件里历史值 7555 是旧版规则，写死端口会连到不存在的设备。
+
+### 切号判定（为什么能省时间）
+worker 每取一个号，先读 MuMu 个人中心里的账号 ID：
+
+- 读出的 ID 等于目标号 → **不切号**，直接跑（省 1.5~2 分钟）
+- 读不出 / 不等于 → 强制切号
+
+ID 识别用 0-9 字形模板做滑动匹配（`core/digitocr.py`）。
+不能用等宽切格：实测 `1` 墨迹只有 4px 宽、`0` 有 10~11px，切格会在第 5 位后整体错位。
+识别不确定时返回 None，调用方降级为强制切号——**绝不猜**，避免跑在错误账号上。
+
+生成/补齐模板：
+```bash
+python main.py --instance inst0 --capture-id      # 打开个人中心读 ID 并存图
+python tools/build_digit_templates.py --shot logs/capture/id_xxx.png:30790421
+```
+两个号的 ID 合起来覆盖 0-9 即可（30790421 覆盖 0-4/7/9，7187965 覆盖 5/6/8）。
+
+### 去重与失败标记
+- **一次启动内**：队列 + 跨进程锁，一个号只会被一个实例跑一次
+- **跨批次**：当日已 `ok`/`partial` 的号不再进队列（`--rerun-done` 可强制）
+- **失败不重试不静默**：写入 `state/accounts_status.json`、`state/needs_human.json`，并留 `logs/<account>/` 日志与截图
+- 进程崩溃：队列里 `running` 的号下次启动自动放回 `pending`
+
+### 性能（15min → 目标 7min/号）
+| 优化 | 效果 |
+|---|---|
+| `vision.raw_screenshot: true` | screencap 原始像素替代 PNG：单张 **2.6s → 0.4s**（PNG 解码是纯 Python） |
+| `state.debug_shots: false` | 不再每步前后各存一张（每号约 140 张） |
+| 悬浮球两级匹配 | 全屏 step=1 要扫 130 万位置（6s），改粗搜+精修后 1s |
+
+### 已知限制
+- 单实例超时保护默认 60 分钟（`--timeout`），不重启实例，失败号进人工清单
+- 同机多开仍共享出口 IP，账号存活率由平台风控决定，指纹差异化只能降低关联信号
+- 每号都切号时，登录环节是主要风险点：验证码/风控失败会标记 `login_failed` 并跳过该号
+
+---
+
 
 图像处理是**纯标准库手写**的 PNG 解码 + 模板匹配，**不需要 PIL / opencv**。唯一必需第三方库是 `PyYAML`。
 

@@ -25,7 +25,13 @@ from pathlib import Path
 
 from .adb import ADB
 from .engine import Engine, GameAborted
-from .image import template_match
+from .image import mean_brightness, template_match, template_match_fast
+
+
+# 悬浮球模板匹配下限：亮色大厅背景下实测 0.75~0.79，0.9 会误判"找不到"
+FLOAT_BALL_MIN = 0.62
+# 个人中心面板区域（左侧），用于校验面板是否已打开/收起
+PANEL_PROBE_BOX = (10, 300, 300, 560)
 
 
 class AccountSwitcher:
@@ -46,7 +52,38 @@ class AccountSwitcher:
         self.engine = engine
         self.log = engine.log
 
-    # ---------- 公共入口 ----------
+    # ---------- 当前登录号识别 ----------
+
+    def current_id(self) -> str | None:
+        """读当前登录账号的 ID（MuMu 个人中心里那串数字）。
+
+        识别不出返回 None —— 调用方必须按"需要切号"处理，绝不猜。
+        读出后会把面板关掉，不留在屏幕上影响后续任务。
+        """
+        from .digitocr import DigitReader
+
+        reader = DigitReader(self._digit_dir(),
+                             threshold=float(self.engine.cfg.get("vision", {})
+                                            .get("digit_threshold", 0.72)))
+        try:
+            # 轻量清场：每号都要调这个函数，不能每次都走 ensure_main（几十秒）
+            if not self.engine.check_signal(self.engine.shot(), "at_main"):
+                self._dismiss_main_overlays()
+            self._open_mumu_panel()
+            time.sleep(1.2)
+            res = reader.read(self.engine.shot())
+        finally:
+            self._close_mumu_panel()
+        if res is None:
+            self.log.info("当前账号 ID 识别失败（按需要切号处理）")
+            return None
+        self.log.info("当前登录 ID: %s（置信 %.3f）", res.text, res.confidence)
+        return res.text
+
+    def _digit_dir(self):
+        return self.engine.base_dir / "templates" / "digits"
+
+    # ---------- 切号 ----------
 
     def switch(self, login_id: str, password: str) -> None:
         """切到指定账号并进入游戏主界面。"""
@@ -74,21 +111,45 @@ class AccountSwitcher:
                 break
             self.engine.dismiss_popups()
 
+    def _panel_open(self) -> bool:
+        """左侧个人中心面板是否已滑出：面板底色是深色，实测亮度 47 vs 大厅 189。"""
+        return mean_brightness(self.engine.shot(), PANEL_PROBE_BOX) < 90
+
     def _open_mumu_panel(self) -> None:
-        """点 MuMu 悬浮球打开个人中心。球位置可自定义，用模板全屏搜索。"""
+        """点 MuMu 悬浮球打开个人中心。
+
+        球的可见度随背景变化很大：亮色大厅背景下 NCC 只有 0.75~0.79，
+        原来的 0.9 阈值会直接判定"找不到球"导致切号失败。
+        改为：低阈值定位 + 点完用面板亮度校验 + 偏移重试，宁可多点两次也不误报。
+        """
         img = self.engine.shot()
         tpl = self.engine.load_template("mumu_float_ball.png")
-        # 必须 step=1：step=2 采样太粗，同一颗球的分数会从 0.947 掉到 0.886，导致误判找不到。
-        hit = template_match(img, tpl, threshold=0.5, step=1, search_box=(0, 0, 1600, 900))
-        if not hit or hit[2] < 0.9:
-            raise GameAborted(f"找不到 MuMu 悬浮球（最佳匹配 {hit}），无法切号")
+        # 必须 step=1：step=2 采样太粗，同一颗球的分数会再掉 0.05~0.08
+        hit = template_match_fast(img, tpl, threshold=FLOAT_BALL_MIN,
+                                  search_box=(0, 0, 1600, 900))
+        if not hit:
+            raise GameAborted("找不到 MuMu 悬浮球，无法切号")
 
-        # 模板只含球的可见部分，点击点取模板中心，落在球体上
         x, y = hit[0], hit[1]
         tx, ty = x + tpl.width // 2, y + tpl.height // 2
-        self.log.info("悬浮球命中 @ (%d,%d)，点击 (%d,%d)", x, y, tx, ty)
-        self.adb.tap(tx, ty)
-        time.sleep(2.5)
+        self.log.info("悬浮球命中 (%d,%d) 分数 %.3f，点击 (%d,%d)", x, y, hit[2], tx, ty)
+
+        for dx, dy in ((0, 0), (-8, 6), (8, 6)):
+            self.adb.tap(tx + dx, ty + dy)
+            time.sleep(2.2)
+            if self._panel_open():
+                return
+            self.log.debug("面板未打开，偏移重试 (%d,%d)", dx, dy)
+        raise GameAborted("悬浮球点击后个人中心未打开（可能被其它悬浮层挡住）")
+
+    def _close_mumu_panel(self) -> None:
+        """点面板外的游戏区域把面板收起来，并校验已收起。"""
+        for pt in ((980, 780), (1200, 500)):
+            self.adb.tap(*pt)
+            time.sleep(1.0)
+            if not self._panel_open():
+                return
+        self.log.warning("个人中心面板未能收起，后续由 ensure_main 兜底")
 
     def _open_account_settings(self) -> None:
         """点个人中心里 ID 右侧的 ">" 进入账号设置。"""

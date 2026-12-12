@@ -5,13 +5,27 @@
 # ============================================================
 
 device:
-  serial: "127.0.0.1:7555"
+  serial: "127.0.0.1:16384"   # 单实例模式用；多开时由 instances[].muum_index 自动发现端口覆盖
   adb_path: "C:\\MyApp\\MuMuPlayer\\nx_device\\15.0\\shell\\adb.exe"
+  muum_manager: "C:\\MyApp\\MuMuPlayer\\nx_main\\MuMuManager.exe"
   package: "com.dyyfgame.kuroko.yofun.mumu"
   width: 1600          # 游戏横屏后的截图宽度（所有坐标/模板的基准）
   height: 900          # 游戏横屏后的截图高度
   density: 240         # 标准 DPI；DPI 不同会导致游戏内 UI 缩放不同，模板/坐标会错位
   account: "acc01"     # 账号标识：用于隔离复盘素材目录 logs/unknown/acc01/；多开时每个号改不同值
+
+# ---------------- 多开实例 ----------------
+# 几开就写几项。muum_index = MuMu 多开器里的实例序号（0 起），
+# adb 端口不用手填：启动时用 MuMuManager info 自动发现（不同版本端口规则不同）。
+# accounts：该实例负责的账号 key（来自 accounts.yaml）。
+#   1 个 = 该实例固定跑这个号；不填 = 由 run_all.py 从队列动态派号（推荐）
+instances:
+  - id: inst0
+    muum_index: 0
+    enabled: true
+
+# 并发上限：同时跑几个实例。留空 = 等于 instances 数量
+max_parallel: 3
 
 runtime:
   action_delay: 0.8          # 每次点击后的基础等待（秒）
@@ -461,6 +475,14 @@ state:
   file: "state/progress.json"
   screenshot_on_error: true
   screenshot_dir: "logs"
-  debug_shots: true          # 验证期：每步前后截图归档到 logs/steps/（上线可关）
+  debug_shots: false         # 验证期每步前后截图归档；上线关闭（每号约 140 张，占大量时间）
   # 未知/异常画面采集（复盘补素材）：logs/unknown/<account>/<日期>/ + index.jsonl
   unknown_keep_days: 7       # 自动清理超过 N 天的复盘素材
+
+# ---------------- 视觉/性能 ----------------
+vision:
+  raw_screenshot: true       # 用 screencap 原始像素代替 PNG：单张 2.6s -> 0.4s（需 numpy）
+  low_score: 0.6             # 信号分数"擦线"阈值，低于它才值得复盘
+  digit_templates: "templates/digits"   # 0-9 字形模板
+  digit_threshold: 0.72      # ID 数字识别置信阈值；低于它整串判为未识别 -> 强制切号
+

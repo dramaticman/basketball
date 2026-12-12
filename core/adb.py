@@ -96,6 +96,18 @@ class ADB:
             raise ADBError(f"截图失败: returncode={r.returncode}, bytes={len(r.stdout)}")
         return r.stdout
 
+    def screenshot_raw(self) -> bytes:
+        """返回 screencap 原始字节（16 字节头 + RGBA 像素）。
+
+        为什么不用 PNG：PNG 解码在本项目是纯 Python 实现，实测一张 1600x900 要 1.8 秒，
+        而原始像素只需 numpy 切片，几乎零成本。全量任务每号约 150 张截图，
+        这一项直接决定单号是 15 分钟还是 6 分钟。
+        """
+        r = self._run(["exec-out", "screencap"], capture=True)
+        if r.returncode != 0 or len(r.stdout) < 1024:
+            raise ADBError(f"raw 截图失败: returncode={r.returncode}, bytes={len(r.stdout)}")
+        return r.stdout
+
     def screenshot_to(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(self.screenshot())

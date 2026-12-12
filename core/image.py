@@ -153,6 +153,25 @@ def load_png(path: str | Path) -> Image:
     return decode_png(Path(path).read_bytes())
 
 
+def decode_raw(payload: bytes) -> "Image | None":
+    """解析 screencap 原始输出（16 字节头 + RGBA8888 像素），返回 3 通道 Image。
+
+    比 decode_png 快两个数量级；没有 numpy 时返回 None，由调用方退回 PNG 路径。
+    """
+    if _np is None or len(payload) < 16:
+        return None
+    width, height, fmt, _colorspace = struct.unpack("<IIII", payload[:16])
+    if fmt != 1 or width <= 0 or height <= 0 or width * height > 8000 * 8000:
+        return None            # fmt!=1 表示不是 RGBA_8888，交给 PNG 兜底
+    stride = width * 4
+    need = stride * height
+    body = payload[16 : 16 + need]
+    if len(body) < need:
+        return None
+    arr = _np.frombuffer(body, dtype=_np.uint8).reshape(height, width, 4)[:, :, :3]
+    return Image(width, height, 3, arr.tobytes())
+
+
 def save_png(img: Image, path: str | Path) -> None:
     """写回 PNG（无 filter，便于后续读取）。"""
     path = Path(path)
@@ -235,6 +254,31 @@ def region_matches(
             if color_distance(region.pixels[p : p + 3], ref_rgb) <= tolerance:
                 hit += 1
     return hit / n >= min_ratio
+
+
+def template_match_fast(
+    scene: Image,
+    template: Image,
+    threshold: float = 0.85,
+    search_box: tuple[int, int, int, int] | None = None,
+    coarse: int = 3,
+) -> tuple[int, int, float] | None:
+    """先粗后细的两级匹配。
+
+    全屏 step=1 匹配一个 31x55 的小模板要扫 130 万个位置，纯 Python 循环要 6 秒；
+    先用 step=3 定位、再在命中点附近 ±2*coarse 内精修，耗时降到 1/10，精度不变。
+    """
+    hit = template_match(scene, template, threshold=-1, step=coarse, search_box=search_box)
+    if not hit:
+        return None
+    cx, cy, _ = hit
+    tw, th = template.width, template.height
+    pad = coarse * 3
+    box = (max(0, cx - tw // 2 - pad), max(0, cy - th // 2 - pad),
+           min(scene.width, cx + tw // 2 + pad), min(scene.height, cy + th // 2 + pad))
+    fine = template_match(scene, template, threshold=-1, step=1, search_box=box)
+    best = fine if (fine and fine[2] >= hit[2]) else hit
+    return best if best[2] >= threshold else None
 
 
 def template_match(
