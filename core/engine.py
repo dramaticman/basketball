@@ -557,12 +557,27 @@ class Engine:
                 self.dismiss_popups(keep=keep)
 
         elif action == "tap_if":
-            img = self.shot()
-            if self.check_signal(img, step["signal"]):
+            # 切换页签后按钮要等一帧才渲染出来，一次判定会误判"没有"。
+            # 实测：每日任务页的"一键领取"在切 tab 后约 0.4s 才出现，
+            # 立即检查拿到的是 0 分，等 0.6s 后是 0.93。
+            wait = float(step.get("wait_until", 2.0))
+            deadline = time.time() + wait
+            hit = self.check_signal(self.shot(), step["signal"])
+            while not hit and time.time() < deadline:
+                time.sleep(0.4)
+                hit = self.check_signal(self.shot(), step["signal"])
+            if not hit:
+                # 再全精度复核一次：粗搜(coarse=6)会漏掉按钮类小模板
+                sig = self.signals.get(step["signal"]) or {}
+                if sig.get("kind") == "template":
+                    tpl = self.load_template(sig["template"])
+                    hit = template_match(self.shot(), tpl, threshold=float(sig.get("threshold", 0.8)),
+                                         step=1, search_box=tuple(sig["box"])) is not None
+            if hit:
                 self.log.info("条件命中，点击: %s", desc)
                 self.tap(step["at"], step.get("wait"))
             else:
-                self.log.info("条件未命中，跳过: %s", desc)
+                self.log.info("条件未命中（已等待 %.1fs），跳过: %s", wait, desc)
             # no_dismiss：保留点击后弹出的"恭喜获得"，交给后续 check_popup 当完成标志
             if not step.get("no_dismiss", False):
                 self.dismiss_popups()
@@ -576,6 +591,102 @@ class Engine:
                 self.adb.tap(*step["at"])
                 time.sleep(interval)
             time.sleep(self.runtime["human_jitter"])
+
+        elif action == "ensure_task_page":
+            # 小助手会"记住上次停在哪个页签"（上轮最后停在快捷领奖 -> 这轮一打开
+            # 还是快捷领奖，于是"每日任务"的一键领取根本不在当前页）。
+            # 所以先看页面标记，不在就按"任务锚点 -> 兄弟行"逐步点，每一步都复核标记。
+            # marker 可选：某些页面找不到"各账号都一致"的标记（成长任务页随等级变化），
+            # 传空则退化为"尽力点击、不校验"，避免标记失配导致整任务误判失败。
+            has_marker = bool(step.get("marker"))
+            marker = self.load_template(step["marker"]) if has_marker else None
+            # 默认全屏找标记：标记可能出现在页面任意高度（成长页在 y~730），
+            # 用小框会把"已经在目标页"误判成"不在"，然后在页面上乱点。
+            mbox = tuple(step.get("marker_box", (0, 0, 1600, 900)))
+            # 锚点也可能有蓝底/白底两种外观（"任务"行选中与否），两个都试
+            anchor_names = step.get("anchors") or [step["anchor"]]
+            anchor_tpls = [(n, self.load_template(n)) for n in anchor_names]
+            abox = tuple(step.get("anchor_box", (0, 130, 260, 320)))
+            offset = step.get("row_offset", [0, 0])
+            th = float(step.get("threshold", 0.88))
+            mth = float(step.get("marker_threshold", 0.85))
+
+            def on_page() -> bool:
+                if marker is None:
+                    return False      # 无标记时不做判定，流程走"点一次即可"
+                return template_match(self.shot(), marker, threshold=mth,
+                                      step=2, search_box=mbox) is not None
+
+            if on_page():
+                self.log.info("已在目标页（%s）", desc)
+                return StepResult(True)
+            if marker is None:
+                # 无标记：点锚点展开 + 点目标行，一次到位，不判定
+                hit = self._find_anchor(anchor_tpls, th, abox)
+                if not hit:
+                    raise GameAborted(f"找不到任务锚点: {anchor_names}（{desc}）")
+                self.adb.tap(hit[0], hit[1])
+                time.sleep(float(step.get("wait", 1.6)))
+                tx, ty = int(hit[0] + offset[0]), int(hit[1] + offset[1])
+                self.tap([tx, ty], step.get("wait", 1.5))
+                self.log.info("已点击目标页签 (%d,%d)（无标记校验）", tx, ty)
+                return StepResult(True)
+            for i in range(3):
+                hit = self._find_anchor(anchor_tpls, th, abox)
+                if not hit:
+                    raise GameAborted(f"找不到任务锚点: {anchor_names}（{desc}）")
+                self.log.info("展开抽屉: 点锚点 %s", hit[:2])
+                self.adb.tap(hit[0], hit[1])
+                time.sleep(float(step.get("wait", 1.8)))
+                if on_page():
+                    self.log.info("已在目标页（%s）", desc)
+                    return StepResult(True)
+                tx, ty = int(hit[0] + offset[0]), int(hit[1] + offset[1])
+                self.log.info("点目标页签: (%d,%d)", tx, ty)
+                self.tap([tx, ty], step.get("wait", 1.5))
+                if on_page():
+                    self.log.info("已切到目标页（%s）", desc)
+                    return StepResult(True)
+            raise GameAborted(f"未能切到目标页（{desc}）")
+
+        elif action == "tap_anchor":
+            # 用"位置稳定、外观唯一"的元素做锚点（如蓝色选中的"任务"行），
+            # 再按固定偏移点兄弟行。兄弟行的背景会随抽屉展开/收起变化，
+            # 直接给它们做模板会失配（实测整行模板从 1.00 掉到 0.77）。
+            tpl = self.load_template(step["template"])
+            box = tuple(step.get("search_box", (0, 0, 1600, 900)))
+            th = float(step.get("threshold", 0.88))
+            hit = template_match_fast(self.shot(), tpl, threshold=th, search_box=box)
+            if not hit:
+                raise GameAborted(f"锚点未找到: {step['template']}（{desc}）")
+            dx, dy = step.get("offset", [0, 0])
+            tx, ty = int(hit[0] + dx), int(hit[1] + dy)
+            self.log.info("锚点 %s @ %s + 偏移(%d,%d) -> 点击(%d,%d)",
+                          step["template"], hit[:2], dx, dy, tx, ty)
+            self.tap([tx, ty], step.get("wait"))
+            if not step.get("no_dismiss"):
+                self.dismiss_popups()
+
+        elif action == "tap_template":
+            # 按模板定位再点：抽屉里每一行的 y 会随"展开/收起/窄条"状态漂移，
+            # 固定坐标在某种状态下必然点空（实测点空后停在上一页，导致后续
+            # "一键领取"检查不到，整任务静默跳过）。
+            tpl = self.load_template(step["template"])
+            box = tuple(step.get("search_box", (0, 0, 1600, 900)))
+            th = float(step.get("threshold", 0.88))
+            deadline = time.time() + float(step.get("wait_until", 1.5))
+            hit = None
+            while True:
+                hit = template_match_fast(self.shot(), tpl, threshold=th, search_box=box)
+                if hit or time.time() >= deadline:
+                    break
+                time.sleep(0.4)
+            if not hit:
+                raise GameAborted(f"未找到目标模板: {step['template']}（{desc}）")
+            self.log.info("模板定位点击: %s @ %s (%.2f)", step["template"], hit[:2], hit[2])
+            self.tap([hit[0], hit[1]], step.get("wait"))
+            if not step.get("no_dismiss"):
+                self.dismiss_popups()
 
         elif action == "swipe":
             self.swipe(step["swipe"])

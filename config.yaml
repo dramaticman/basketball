@@ -446,47 +446,30 @@ tasks:
     name: "活动奖励领取（每日/成长/快捷）"
     enabled: true
     steps:
-      # 小助手整体位于 (1415~1548, 807~889)，中心约 (1480,855)。
-      # 原先点 1520 偏右到图标边缘，实测点不进（12-10 连续失败 3 次），改正中。
+      # 小助手位于 (1415~1548, 807~889)，中心约 (1480,855)。点 1520 会偏到图标边缘点不进。
       - {action: tap, at: [1480, 858], wait: 2.4, expect_not: at_main, desc: "主界面右下'小助手' → 任务页"}
       - {action: detect, signal: task_page, required: true, desc: "确认进入小助手任务页"}
+
       # ===== 子任务1：每日任务 =====
-      # 按需求：找二级前先把一级"任务"抽屉收起再重新展开。
-      # 这里用"点击→检测二级是否出现"驱动（点击一次展开态会先收起，再点才展开），
-      # 不再盲点两次——盲点会因初始状态不同而点反，导致二级菜单消失、后续点空。
-      - {action: navigate_until, templates: [task_menu.png, task_menu_blue.png], search_box: [0, 130, 260, 300],
-         click: true, expect: task_sub_daily, threshold: 0.8, max_tries: 3,
-         swipe: null, desc: "点一级'任务'：先收后展，直到二级菜单真正出现"}
-      - {action: tap, at: [140, 298], wait: 1.0, desc: "点二级'每日任务'"}
-      - {action: tap_if, signal: claim_text, at: [1173, 341], no_dismiss: true, desc: "每日任务：有'一键领取'则点"}
+      # 小助手会记住上次停留的页签（上轮停在快捷领奖 -> 这轮一打开还是它），
+      # 所以不能假设当前页，用页面标记驱动，逐步点并复核。
+      - {action: ensure_task_page, marker: page_daily.png, anchors: [task_menu_blue.png, task_menu.png],
+         row_offset: [9, 93], marker_box: [240, 120, 1300, 300], desc: "确保停在每日任务页"}
+      - {action: tap_if, signal: claim_text, at: [1152, 325], no_dismiss: true, wait_until: 3.0,
+         desc: "每日任务：有'一键领取'则点"}
       - {action: check_popup, desc: "每日任务完成标志（恭喜获得；已领则不弹）"}
+
       # ===== 子任务2：成长任务 =====
-      # 同上：点一次收起，再由 navigate_until 保证真正展开
-      - {action: tap, at: [131, 199], wait: 0.8, desc: "点一级'任务'先收起（重置抽屉状态）"}
-      - {action: navigate_until, templates: [task_menu.png, task_menu_blue.png], search_box: [0, 130, 260, 300],
-         click: true, expect: task_sub_daily, threshold: 0.8, max_tries: 3,
-         swipe: null, desc: "点一级'任务'展开，直到二级菜单真正出现"}
-      - {action: tap, at: [140, 376], wait: 1.0, desc: "点二级'成长任务'"}
-      - {action: tap_if, signal: claim_growth, at: [1173, 341], no_dismiss: true, desc: "成长任务：有'一键领取'则点（按钮样式不同）"}
+      - {action: ensure_task_page, anchors: [task_menu_blue.png, task_menu.png], row_offset: [9, 170],
+         desc: "切到成长任务页（该页无稳定标记，尽力点击）"}
+      - {action: tap_if, signal: claim_growth, at: [1152, 325], no_dismiss: true, wait_until: 3.0,
+         desc: "成长任务：有'一键领取'则点（按钮样式不同）"}
       - {action: check_popup, desc: "成长任务完成标志"}
-      # ===== 子任务3：快捷领奖（独立一级菜单） =====
-      - {action: tap, at: [140, 560], wait: 1.0, desc: "点一级'快捷领奖'"}
-      - {action: tap_if, signal: claim_text, at: [1173, 142], no_dismiss: true, desc: "快捷领奖：有'一键领取'则点（位于页面顶部）"}
+
+      # ===== 子任务3：快捷领奖 =====
+      - {action: ensure_task_page, marker: page_quick.png, anchors: [task_menu_blue.png, task_menu.png],
+         row_offset: [9, 332], marker_box: [240, 150, 1300, 520], desc: "确保停在快捷领奖页"}
+      - {action: tap_if, signal: claim_text, at: [1152, 142], no_dismiss: true, wait_until: 3.0,
+         desc: "快捷领奖：有'一键领取'则点（位于页面顶部）"}
       - {action: check_popup, desc: "快捷领奖完成标志"}
-      # 领完按要求停在任务页，不返回主界面
-
-state:
-  file: "state/progress.json"
-  screenshot_on_error: true
-  screenshot_dir: "logs"
-  debug_shots: false         # 验证期每步前后截图归档；上线关闭（每号约 140 张，占大量时间）
-  # 未知/异常画面采集（复盘补素材）：logs/unknown/<account>/<日期>/ + index.jsonl
-  unknown_keep_days: 7       # 自动清理超过 N 天的复盘素材
-
-# ---------------- 视觉/性能 ----------------
-vision:
-  raw_screenshot: true       # 用 screencap 原始像素代替 PNG：单张 2.6s -> 0.4s（需 numpy）
-  low_score: 0.6             # 信号分数"擦线"阈值，低于它才值得复盘
-  digit_templates: "templates/digits"   # 0-9 字形模板
-  digit_threshold: 0.72      # ID 数字识别置信阈值；低于它整串判为未识别 -> 强制切号
 
