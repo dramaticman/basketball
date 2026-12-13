@@ -454,7 +454,7 @@ tasks:
       # 按需求：找二级前先把一级"任务"抽屉收起再重新展开。
       # 这里用"点击→检测二级是否出现"驱动（点击一次展开态会先收起，再点才展开），
       # 不再盲点两次——盲点会因初始状态不同而点反，导致二级菜单消失、后续点空。
-      - {action: navigate_until, template: task_menu.png, search_box: [0, 150, 260, 270],
+      - {action: navigate_until, templates: [task_menu.png, task_menu_blue.png], search_box: [0, 130, 260, 300],
          click: true, expect: task_sub_daily, threshold: 0.8, max_tries: 3,
          swipe: null, desc: "点一级'任务'：先收后展，直到二级菜单真正出现"}
       - {action: tap, at: [140, 298], wait: 1.0, desc: "点二级'每日任务'"}
@@ -463,7 +463,7 @@ tasks:
       # ===== 子任务2：成长任务 =====
       # 同上：点一次收起，再由 navigate_until 保证真正展开
       - {action: tap, at: [131, 199], wait: 0.8, desc: "点一级'任务'先收起（重置抽屉状态）"}
-      - {action: navigate_until, template: task_menu.png, search_box: [0, 150, 260, 270],
+      - {action: navigate_until, templates: [task_menu.png, task_menu_blue.png], search_box: [0, 130, 260, 300],
          click: true, expect: task_sub_daily, threshold: 0.8, max_tries: 3,
          swipe: null, desc: "点一级'任务'展开，直到二级菜单真正出现"}
       - {action: tap, at: [140, 376], wait: 1.0, desc: "点二级'成长任务'"}

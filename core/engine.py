@@ -492,7 +492,10 @@ class Engine:
         - swipe: 找不到时的滚动坐标
         - expect: 点击后应出现的信号（判定导航成功）
         """
-        tpl = self.load_template(step["template"])
+        # 同一个按钮在"未选中/已选中"下外观可能完全不同（如任务行白底 vs 蓝底），
+        # 单个模板必然顾此失彼，所以支持 templates 列表：任一命中即可。
+        names = step.get("templates") or [step["template"]]
+        tpls = [(n, self.load_template(n)) for n in names]
         box = tuple(step.get("search_box", (0, 0, 1600, 900)))
         swipe = step.get("swipe")
         expect = step.get("expect")
@@ -503,11 +506,16 @@ class Engine:
         for attempt in range(1, max_tries + 1):
             # 1) 滚动寻找目标项
             hit = None
+            hit_name = ""
             for i in range(max_scroll + 1):
                 img = self.shot()
-                hit = template_match(img, tpl, threshold=threshold, step=2, search_box=box)
+                for name, tpl in tpls:
+                    hit = template_match(img, tpl, threshold=threshold, step=2, search_box=box)
+                    if hit:
+                        hit_name = name
+                        break
                 if hit:
-                    self.log.info("导航目标命中: %s @ %s (第%d次尝试)", step["template"], hit[:2], attempt)
+                    self.log.info("导航目标命中: %s @ %s (第%d次尝试)", hit_name, hit[:2], attempt)
                     break
                 if i < max_scroll and swipe:
                     self.swipe(swipe)
