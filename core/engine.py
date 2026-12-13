@@ -154,6 +154,15 @@ class Engine:
             self._template_cache[name] = load_png(path)
         return self._template_cache[name]
 
+    def _find_anchor(self, tpls, threshold: float, box):
+        """按顺序尝试多个锚点模板（同一行"选中/未选中"外观可能不同）。"""
+        img = self.shot()
+        for _name, tpl in tpls:
+            hit = template_match_fast(img, tpl, threshold=threshold, search_box=box)
+            if hit:
+                return hit
+        return None
+
     # ---------- 弹窗守门（登记表驱动） ----------
 
     def find_popup(self, img: Image, skip: set[str] | None = None) -> dict | None:
@@ -653,16 +662,20 @@ class Engine:
             # 用"位置稳定、外观唯一"的元素做锚点（如蓝色选中的"任务"行），
             # 再按固定偏移点兄弟行。兄弟行的背景会随抽屉展开/收起变化，
             # 直接给它们做模板会失配（实测整行模板从 1.00 掉到 0.77）。
-            tpl = self.load_template(step["template"])
+            names = step.get("anchors") or [step["template"]]
+            tpls = [(n, self.load_template(n)) for n in names]
             box = tuple(step.get("search_box", (0, 0, 1600, 900)))
             th = float(step.get("threshold", 0.88))
-            hit = template_match_fast(self.shot(), tpl, threshold=th, search_box=box)
+            hit = self._find_anchor(tpls, th, box)
             if not hit:
-                raise GameAborted(f"锚点未找到: {step['template']}（{desc}）")
-            dx, dy = step.get("offset", [0, 0])
+                if step.get("optional"):
+                    self.log.info("锚点未找到，跳过（可选步骤）: %s", desc)
+                    return StepResult(True)
+                raise GameAborted(f"锚点未找到: {names}（{desc}）")
+            dx, dy = step.get("row_offset") or step.get("offset") or [0, 0]
             tx, ty = int(hit[0] + dx), int(hit[1] + dy)
             self.log.info("锚点 %s @ %s + 偏移(%d,%d) -> 点击(%d,%d)",
-                          step["template"], hit[:2], dx, dy, tx, ty)
+                          names[0], hit[:2], dx, dy, tx, ty)
             self.tap([tx, ty], step.get("wait"))
             if not step.get("no_dismiss"):
                 self.dismiss_popups()
