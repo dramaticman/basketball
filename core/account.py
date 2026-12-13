@@ -227,15 +227,22 @@ class AccountSwitcher:
         raise GameAborted("试遍候选位置仍未打开 MuMu 个人中心（悬浮球可能被隐藏或位置特殊）")
 
     def _close_mumu_panel(self) -> None:
-        """点面板外的游戏区域把面板收起来，并校验已收起。"""
-        for pt in ((980, 780), (1200, 500), (760, 862)):
-            self.adb.tap(*pt)
-            time.sleep(0.9)
+        """用返回键收起 MuMu 面板/弹窗。
+
+        【为什么不用点屏幕】面板会向下钻出"账号设置""切换帐号""添加账号"等多层页面，
+        按固定坐标点空白处很容易点到这些按钮（实测把实例1点进了"切换帐号"弹窗，
+        卡住后续所有返回）。返回键不会误触业务按钮，逐层退出即可。
+        """
+        # 依次尝试：弹窗右上角 X → "取消"按钮 → 点面板外空白
+        # 绝不用返回键：MuMu SDK 里连续返回会一层层退到"退出游戏"确认框，
+        # 再按一下就把游戏退了，任务全废。
+        for pt in ((1180, 136), (980, 650), (1250, 200)):
             if not self._panel_open():
                 return
-        self.adb.keyevent(4)        # 最后用返回键兜底
-        time.sleep(0.8)
-        self.log.warning("个人中心面板未能收起，后续由 ensure_main 兜底")
+            self.adb.tap(*pt)
+            time.sleep(1.0)
+        if self._panel_open():
+            self.log.warning("MuMu 面板未能收起，后续由 ensure_main 兜底")
 
     def _open_account_settings(self) -> None:
         """点个人中心里 ID 右侧的 ">" 进入账号设置。"""
