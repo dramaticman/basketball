@@ -21,7 +21,7 @@ from .adb import ADB, ADBError
 from .collector import Collector
 from .image import (
     Image, decode_png, decode_raw, load_png, region_matches, template_match,
-    green_ratio, mean_brightness,
+    template_match_fast, green_ratio, mean_brightness,
 )
 
 
@@ -120,12 +120,14 @@ class Engine:
         if kind == "green":
             return green_ratio(img, box, int(sig.get("dominance", 15))) >= float(sig["min_ratio"])
         if kind == "template":
-            hit = template_match(
+            # 弹窗信号每步都要扫一遍，用两级匹配（粗搜+精修）代替全精度扫描：
+            # 大模板全精度要 2s，两级后 0.2s，精度不变（命中点仍在 1px 网格上精修）。
+            hit = template_match_fast(
                 img,
                 self.load_template(sig["template"]),
                 threshold=float(sig.get("threshold", 0.9)),
-                step=int(sig.get("step", 2)),
                 search_box=box,
+                coarse=int(sig.get("coarse", 6)),
             )
             return hit is not None
         if kind == "brightness_below":
@@ -165,7 +167,8 @@ class Engine:
                 return item
         return None
 
-    def has_unknown_popup(self, img: Image, confirm: bool = True) -> bool:
+    def has_unknown_popup(self, img: Image, confirm: bool = True,
+                          skip_popup_scan: bool = False) -> bool:
         """陌生弹窗兜底：中央大面板整体高亮，且登记表未命中。
 
         confirm=True 时命中后隔 0.6s 再拍一张复检，两次都命中才算——
@@ -174,7 +177,8 @@ class Engine:
         detect = self.popup_cfg.get("unknown_detect")
         if not detect:
             return False
-        if self.find_popup(img) is not None:
+        # 调用方刚扫过登记表时跳过重复扫描（每次扫描约 2~7s，不能白跑两遍）
+        if not skip_popup_scan and self.find_popup(img) is not None:
             return False
         # 已知的浅色业务页面（如小助手任务页）不能被亮面兜底误判成陌生弹窗，
         # 否则各任务的 clean 会把整页当成弹窗去"关闭"，把正常页面点乱。
@@ -299,7 +303,7 @@ class Engine:
                 )
             item = self.find_popup(img, skip=keep)
             if item is None:
-                if self.has_unknown_popup(img):
+                if self.has_unknown_popup(img, skip_popup_scan=True):
                     self._collect(img, "unknown_popup")
                     policy = self.popup_cfg.get("unknown_policy", "abort")
                     if policy == "safe_close":

@@ -23,9 +23,12 @@ instances:
   - id: inst0
     muum_index: 0
     enabled: true
+  - id: inst1
+    muum_index: 1
+    enabled: true
 
 # 并发上限：同时跑几个实例。留空 = 等于 instances 数量
-max_parallel: 3
+max_parallel: 2
 
 runtime:
   action_delay: 0.8          # 每次点击后的基础等待（秒）

@@ -58,7 +58,11 @@ class AccountSwitcher:
         """读当前登录账号的 ID（MuMu 个人中心里那串数字）。
 
         识别不出返回 None —— 调用方必须按"需要切号"处理，绝不猜。
-        读出后会把面板关掉，不留在屏幕上影响后续任务。
+
+        【安全约束】这里绝不能调 dismiss_popups / ensure_main：
+        此刻设备还登录着"上一个号"，而清场规则里有带副作用的动作
+        （签到弹窗的关闭序列就包含"点签到"）。在旧号上执行、却记到目标账号名下，
+        会造成"旧号被静默操作、新号被误标完成"。所以只做只读检查 + 按返回键退出。
         """
         from .digitocr import DigitReader
 
@@ -66,9 +70,8 @@ class AccountSwitcher:
                              threshold=float(self.engine.cfg.get("vision", {})
                                             .get("digit_threshold", 0.72)))
         try:
-            # 轻量清场：每号都要调这个函数，不能每次都走 ensure_main（几十秒）
-            if not self.engine.check_signal(self.engine.shot(), "at_main"):
-                self._dismiss_main_overlays()
+            if not self._at_main_quiet():
+                self._back_out_quiet()
             self._open_mumu_panel()
             time.sleep(1.2)
             res = reader.read(self.engine.shot())
@@ -80,19 +83,38 @@ class AccountSwitcher:
         self.log.info("当前登录 ID: %s（置信 %.3f）", res.text, res.confidence)
         return res.text
 
+    def _at_main_quiet(self) -> bool:
+        return self.engine.check_signal(self.engine.shot(), "at_main")
+
+    def _back_out_quiet(self, tries: int = 3) -> None:
+        """只按返回键退出二级页面，不点任何游戏按钮（不清场、不签到、不领奖）。"""
+        for _ in range(tries):
+            self.adb.tap(*self.engine.common["back_button"])
+            time.sleep(1.2)
+            if self._at_main_quiet():
+                return
+
     def _digit_dir(self):
         return self.engine.base_dir / "templates" / "digits"
 
     # ---------- 切号 ----------
 
     def switch(self, login_id: str, password: str) -> None:
-        """切到指定账号并进入游戏主界面。"""
+        """切到指定账号并进入游戏主界面。
+
+        全程在 MuMu 面板里操作，不碰游戏 UI —— 面板是系统级悬浮层，
+        即使底下压着活动页/弹窗也不影响点击，所以不需要先清场。
+        """
         if not login_id or not password:
             raise GameAborted("账号或密码为空，无法切换")
         self.log.info("开始切换账号: %s", login_id)
 
-        self._dismiss_main_overlays()
-        self._open_mumu_panel()
+        try:
+            self._open_mumu_panel()
+        except GameAborted:
+            # 面板打不开多半是卡在二级页面，按返回键退出来再试一次
+            self._back_out_quiet()
+            self._open_mumu_panel()
         self._open_account_settings()
         self._open_switch_account()
         self._fill_credentials(login_id, password)
@@ -102,14 +124,8 @@ class AccountSwitcher:
 
     # ---------- 各步骤 ----------
 
-    def _dismiss_main_overlays(self) -> None:
-        """主界面上可能盖着活动层/签到弹窗，先清掉，否则后续点击全被吃掉。"""
-        self.engine.ensure_main()
-        for _ in range(3):
-            img = self.engine.shot()
-            if self.engine.check_signal(img, "at_main"):
-                break
-            self.engine.dismiss_popups()
+    # 说明：清场动作（dismiss_popups / ensure_main）只能在"确认当前账号就是目标账号"
+    # 之后执行，否则会拿旧账号的真实操作去记新账号的账。切号/读号流程里一律禁用。
 
     def _panel_open(self) -> bool:
         """左侧个人中心面板是否已滑出：面板底色是深色，实测亮度 47 vs 大厅 189。"""

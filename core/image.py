@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import struct
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 try:  # 可选加速
@@ -27,6 +27,9 @@ class Image:
     height: int
     channels: int
     pixels: bytes
+    # 灰度结果缓存。一次截图会被十几个模板信号各比对一次，
+    # 而灰度转换是逐像素 Python 循环（全屏约 0.34s）——不缓存就白算十几遍。
+    _gray_cache: "Image | None" = field(default=None, repr=False, compare=False)
 
     def pixel(self, x: int, y: int) -> tuple[int, ...]:
         i = (y * self.width + x) * self.channels
@@ -48,12 +51,18 @@ class Image:
         return Image(w, h, self.channels, bytes(out))
 
     def grayscale(self) -> "Image":
+        if self._gray_cache is not None:
+            return self._gray_cache
+        if self.channels == 1:
+            self._gray_cache = self
+            return self
         out = bytearray(self.width * self.height)
         for i in range(self.width * self.height):
             p = i * self.channels
             r, g, b = self.pixels[p], self.pixels[p + 1], self.pixels[p + 2]
             out[i] = (r * 299 + g * 587 + b * 114) // 1000
-        return Image(self.width, self.height, 1, bytes(out))
+        self._gray_cache = Image(self.width, self.height, 1, bytes(out))
+        return self._gray_cache
 
     def mean_rgb(self) -> tuple[int, int, int]:
         n = self.width * self.height

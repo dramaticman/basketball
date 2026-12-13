@@ -325,7 +325,9 @@ def main() -> int:
         out_dir = BASE_DIR / "logs" / "capture"
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        switcher._dismiss_main_overlays()
+        # 只读采集：不走清场（清场会真实点游戏按钮，可能签到/领奖）
+        if not switcher._at_main_quiet():
+            switcher._back_out_quiet()
         switcher._open_mumu_panel()
         time.sleep(1.2)
         img = engine.shot()
