@@ -353,7 +353,8 @@ tasks:
     enabled: true
     steps:
       - {action: tap, at: [72, 380], wait: 1.5, expect_not: at_main, desc: "主界面 → 扭蛋"}
-      - {action: tap, at: [150, 830], wait: 1.5, desc: "切换到常驻"}
+      # tab 由 2 个变 3 个（限时/返场/常驻），常驻在第三位，x 由 150 移到 263
+      - {action: tap, at: [263, 811], wait: 1.5, desc: "切换到常驻"}
       - {action: scroll_until, template: "wish_gacha.png", direction: down,
          swipe: [130, 700, 130, 300], search_box: [10, 100, 270, 780],
          click: true, desc: "左侧列表下滑找心愿扭蛋并点击"}

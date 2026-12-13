@@ -25,7 +25,7 @@ from pathlib import Path
 
 from .adb import ADB
 from .engine import Engine, GameAborted
-from .image import mean_brightness, template_match, template_match_fast
+from .image import mean_brightness
 
 
 # 悬浮球模板匹配下限：亮色大厅背景下实测 0.75~0.79，0.9 会误判"找不到"
@@ -70,11 +70,9 @@ class AccountSwitcher:
                              threshold=float(self.engine.cfg.get("vision", {})
                                             .get("digit_threshold", 0.72)))
         try:
-            if not self._at_main_quiet():
-                self._back_out_quiet()
-            self._open_mumu_panel()
-            time.sleep(1.2)
-            res = reader.read(self.engine.shot())
+            # 不需要先回主界面：悬浮球在任何游戏内页面都能点开面板，
+            # 每号省下 3 次返回键 + 3 次主界面判定（约 7 秒）
+            res = self._open_panel_and_read(reader)
         finally:
             self._close_mumu_panel()
         if res is None:
@@ -127,44 +125,116 @@ class AccountSwitcher:
     # 说明：清场动作（dismiss_popups / ensure_main）只能在"确认当前账号就是目标账号"
     # 之后执行，否则会拿旧账号的真实操作去记新账号的账。切号/读号流程里一律禁用。
 
+    def _open_panel_and_read(self, reader):
+        """点候选位置打开个人中心，并以"能否读出 ID"判定成功。
+
+        为什么不用区域亮度判断：个人中心的几个子页亮度差异很大
+        （主页偏暗、账号设置页有亮色卡片），会把"已打开"误判成"没打开"，
+        接着继续点别的候选点，反而把面板关掉了。
+        用"能不能读到 ID"判定，正好等于我们真正关心的事。
+        """
+        if self._panel_open():
+            # 已经是打开状态，直接读，不要再点（点一下会关掉）
+            time.sleep(0.8)
+            res = reader.read(self.engine.shot())
+            if res is not None:
+                return res
+
+        cached = self._load_ball()
+        candidates: list[tuple[int, int]] = []
+        if cached:
+            candidates.append(cached)
+        for y in (475, 300, 200, 650, 400, 560, 760, 120):
+            for x in (32, 1568, 20):
+                if (x, y) not in candidates:
+                    candidates.append((x, y))
+
+        for i, (x, y) in enumerate(candidates[:12]):
+            self.adb.tap(x, y)
+            time.sleep(2.0 if i == 0 else 1.8)
+            res = reader.read(self.engine.shot())
+            if res is None:
+                # 可能刚才那一下把已打开的面板关掉了，再点一次同一个位置
+                self.adb.tap(x, y)
+                time.sleep(1.8)
+                res = reader.read(self.engine.shot())
+            if res is not None:
+                if cached != (x, y):
+                    self._save_ball(x, y)
+                    self.log.info("悬浮球位置已记录: (%d,%d) -> %s", x, y, self._ball_path().name)
+                return res
+        return None
+
     def _panel_open(self) -> bool:
         """左侧个人中心面板是否已滑出：面板底色是深色，实测亮度 47 vs 大厅 189。"""
         return mean_brightness(self.engine.shot(), PANEL_PROBE_BOX) < 90
 
+    def _ball_path(self):
+        inst = (self.engine.cfg.get("device") or {}).get("instance_id") or "default"
+        return self.engine.base_dir / "state" / f"ball_{inst}.json"
+
+    def _load_ball(self) -> tuple[int, int] | None:
+        import json
+
+        p = self._ball_path()
+        if not p.exists():
+            return None
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            return int(d["x"]), int(d["y"])
+        except Exception:  # noqa: BLE001 损坏就重新探测
+            return None
+
+    def _save_ball(self, x: int, y: int) -> None:
+        import json
+
+        p = self._ball_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"x": x, "y": y, "ts": time.strftime("%Y-%m-%dT%H:%M:%S")}),
+                     encoding="utf-8")
+
     def _open_mumu_panel(self) -> None:
-        """点 MuMu 悬浮球打开个人中心。
+        """打开 MuMu 个人中心。
 
-        球的可见度随背景变化很大：亮色大厅背景下 NCC 只有 0.75~0.79，
-        原来的 0.9 阈值会直接判定"找不到球"导致切号失败。
-        改为：低阈值定位 + 点完用面板亮度校验 + 偏移重试，宁可多点两次也不误报。
+        【为什么不再用模板匹配】实测那个"悬浮球"不出现在截图里（属于系统层悬浮窗，
+        截屏拿不到），`mumu_float_ball.png` 实际上是误采的游戏画面碎片——
+        它在 0 号实例凑巧 0.7 分、1 号实例只有 0.49，点上去毫无反应。
+        而且每个实例球的位置都不一样（0 号 y=475、1 号 y=300）。
+
+        所以改成：先试缓存位置 → 不行就按候选点试位 →
+        每次点击后用"面板区亮度"（面板打开约 47，大厅约 190）判定是否真打开，
+        成功后把坐标按实例存下来，后续直接命中。
         """
-        img = self.engine.shot()
-        tpl = self.engine.load_template("mumu_float_ball.png")
-        # 必须 step=1：step=2 采样太粗，同一颗球的分数会再掉 0.05~0.08
-        hit = template_match_fast(img, tpl, threshold=FLOAT_BALL_MIN,
-                                  search_box=(0, 0, 1600, 900))
-        if not hit:
-            raise GameAborted("找不到 MuMu 悬浮球，无法切号")
+        if self._panel_open():      # 已经是打开状态就别再点，否则会把它关掉
+            return
+        cached = self._load_ball()
+        candidates: list[tuple[int, int]] = []
+        if cached:
+            candidates.append(cached)
+        for y in (300, 475, 200, 650, 400, 560, 760, 120):
+            for x in (32, 1568, 20):
+                if (x, y) not in candidates:
+                    candidates.append((x, y))
 
-        x, y = hit[0], hit[1]
-        tx, ty = x + tpl.width // 2, y + tpl.height // 2
-        self.log.info("悬浮球命中 (%d,%d) 分数 %.3f，点击 (%d,%d)", x, y, hit[2], tx, ty)
-
-        for dx, dy in ((0, 0), (-8, 6), (8, 6)):
-            self.adb.tap(tx + dx, ty + dy)
-            time.sleep(2.2)
+        for i, (x, y) in enumerate(candidates[:16]):
+            self.adb.tap(x, y)
+            time.sleep(1.8 if i else 2.2)
             if self._panel_open():
+                if cached != (x, y):
+                    self._save_ball(x, y)
+                    self.log.info("悬浮球位置已记录: (%d,%d) -> %s", x, y, self._ball_path().name)
                 return
-            self.log.debug("面板未打开，偏移重试 (%d,%d)", dx, dy)
-        raise GameAborted("悬浮球点击后个人中心未打开（可能被其它悬浮层挡住）")
+        raise GameAborted("试遍候选位置仍未打开 MuMu 个人中心（悬浮球可能被隐藏或位置特殊）")
 
     def _close_mumu_panel(self) -> None:
         """点面板外的游戏区域把面板收起来，并校验已收起。"""
-        for pt in ((980, 780), (1200, 500)):
+        for pt in ((980, 780), (1200, 500), (760, 862)):
             self.adb.tap(*pt)
-            time.sleep(1.0)
+            time.sleep(0.9)
             if not self._panel_open():
                 return
+        self.adb.keyevent(4)        # 最后用返回键兜底
+        time.sleep(0.8)
         self.log.warning("个人中心面板未能收起，后续由 ensure_main 兜底")
 
     def _open_account_settings(self) -> None:
