@@ -25,6 +25,10 @@ from .image import (
 )
 
 
+class DryRunStop(RuntimeError):
+    """干跑模式到达花钱步骤，正常终止（不算失败）。"""
+
+
 class GameAborted(RuntimeError):
     """任务异常中止（掉线/公告/活动到期/陌生弹窗/超出重试）。"""
 
@@ -68,6 +72,7 @@ class Engine:
         self.debug_shots = bool(cfg.get("state", {}).get("debug_shots", False))
         # raw 截图开关（默认开）；无 numpy 时 decode_raw 返回 None 自动退回 PNG
         self.use_raw = bool(cfg.get("vision", {}).get("raw_screenshot", True))
+        self.dry_run = bool(cfg.get("_dry_run", False))
         self.shots_dir = base_dir / "logs" / "steps"
         self._shot_seq = 0
         # 未知/异常画面采集（按账号隔离，供复盘补素材）
@@ -120,6 +125,13 @@ class Engine:
         if kind == "green":
             return green_ratio(img, box, int(sig.get("dominance", 15))) >= float(sig["min_ratio"])
         if kind == "template":
+            # 小搜索框（如卡片内的价格行/限购行）直接用全精度：
+            # 粗搜步长 6 会直接跨过 60x44 这种小目标，两级匹配在这里反而漏检。
+            bw, bh = box[2] - box[0], box[3] - box[1]
+            if bw * bh <= 40000:
+                return template_match(img, self.load_template(sig["template"]),
+                                      threshold=float(sig.get("threshold", 0.9)),
+                                      step=1, search_box=box) is not None
             # 弹窗信号每步都要扫一遍，用两级匹配（粗搜+精修）代替全精度扫描：
             # 大模板全精度要 2s，两级后 0.2s，精度不变（命中点仍在 1px 网格上精修）。
             hit = template_match_fast(
@@ -153,6 +165,32 @@ class Engine:
                 raise GameAborted(f"缺少模板图片: {path}")
             self._template_cache[name] = load_png(path)
         return self._template_cache[name]
+
+    @staticmethod
+    def _relative_box(hit, offset, size):
+        """把命中的中心点 + 偏移 + 尺寸 换算成搜索框。"""
+        cx, cy = int(hit[0] + offset[0]), int(hit[1] + offset[1])
+        w, h = size
+        return (cx - w // 2, cy - h // 2, cx + w // 2, cy + h // 2)
+
+    def _frame_diff(self, a: Image, b: Image) -> float:
+        """两帧灰度平均绝对差，用于判断"滑到底/到顶后画面不再变化"。"""
+        ga, gb = a.grayscale(), b.grayscale()
+        n = min(len(ga.pixels), len(gb.pixels))
+        if n == 0:
+            return 999.0
+        step = max(1, n // 20000)      # 抽样，够用且快
+        total = 0
+        cnt = 0
+        for i in range(0, n, step):
+            total += abs(ga.pixels[i] - gb.pixels[i])
+            cnt += 1
+        return total / max(1, cnt)
+
+    @staticmethod
+    def _tpl_name(step, tpl) -> str:
+        return getattr(tpl, "name", "?")
+
 
     def _find_anchor(self, tpls, threshold: float, box):
         """按顺序尝试多个锚点模板（同一行"选中/未选中"外观可能不同）。"""
@@ -437,33 +475,90 @@ class Engine:
         post_delay = float(step.get("post_swipe_delay", 0.35))  # 滑动后等列表停稳再检测
 
         # 先回到列表顶部（固定起点）
+        # 老做法：固定拖 reset_count 次。问题是不知道到底到没到顶——
+        # 列表比 N 屏长就归不了顶，起点偏一行，后面整体偏位、模板全失配。
+        # 新做法：拖到"画面不再变化"就停（stable_px 像素差阈值），既准又快。
         reset_swipe = step.get("reset_swipe")
         if reset_swipe:
             n = int(step.get("reset_count", 12))
-            self.log.debug("搜索前回顶部：反向滑动 %d 次", n)
-            for _ in range(n):
+            stable_px = float(step.get("reset_stable_px", 3.0))
+            prev = None
+            moved = 0
+            for i in range(n):
+                before = self.shot()
                 self.swipe(reset_swipe)
-            time.sleep(0.5)
+                time.sleep(0.45)
+                after = self.shot()
+                diff = self._frame_diff(before, after)
+                moved = i + 1
+                if diff <= stable_px:
+                    self.log.info("归顶完成：拖 %d 次后画面不再变化（差 %.1f）", moved, diff)
+                    break
+                prev = after
+            else:
+                self.log.warning("归顶：拖满 %d 次画面仍在动（可能列表很长）", n)
+            time.sleep(0.3)
 
+        fast_match = bool(step.get("fast_match"))
+        coarse = int(step.get("coarse", 4))
         for i in range(max_scroll + 1):
             img = self.shot()
-            hit = template_match(img, tpl, threshold=threshold, step=match_step, search_box=box)
+            if fast_match:
+                # 小模板（如 117x90 的商品卡）用 step=2 采样会把 0.97 打成 0.80，
+                # 再配高阈值就会漏检。改成"粗搜定位 + 原地 1px 精修"，既快又不掉分。
+                hit = template_match_fast(img, tpl, threshold=threshold,
+                                          search_box=box, coarse=coarse)
+            else:
+                hit = template_match(img, tpl, threshold=threshold, step=match_step, search_box=box)
             if hit:
                 self.log.info("模板匹配成功: %s @ %s score=%.3f", step["template"], hit[:2], hit[2])
+                # require：命中后必须同时成立的旁证（如"价格行是金币图标"）。
+                # 不成立说明命中到了"长得像但不同"的商品（如蜂蜜柠檬×1 用券版），
+                # 这时不能点、也不该判失败，继续往下找真正的目标。
+                reqs = step.get("require") or []
+                rejected = False
+                for req in reqs:
+                    rbox = self._relative_box(hit, req.get("offset", [0, 0]), req.get("size", [80, 40]))
+                    sig = req.get("signal")
+                    ok = self.check_signal(img, sig, box=rbox) if isinstance(sig, str) else \
+                        template_match(img, self.load_template(req["template"]),
+                                       threshold=float(req.get("threshold", 0.9)),
+                                       step=1, search_box=rbox) is not None
+                    self.log.info("require %s @ %s => %s", req.get("signal") or req.get("template"), rbox, ok)
+                    if not ok:
+                        rejected = True
+                        break
+                if rejected:
+                    if i < max_scroll:
+                        self.swipe(swipe, int(swipe_dur) if swipe_dur else None)
+                        time.sleep(post_delay)
+                        continue
+                    raise GameAborted(f"命中同名商品但旁证不符（{step.get('require_note', 'require 校验失败')}）")
+
                 # gate：命中目标后还需满足额外条件才允许点击。
-                # 典型用途：找到"蜂蜜柠檬×10"后，确认"日限购: 0/100"才买；
-                # 已买过（如 5/100）则跳过整个任务，避免重复消费金币。
                 gate = step.get("gate")
                 if gate:
-                    off = gate.get("offset", [0, 0])
-                    gw, gh = gate.get("size", [140, 44])
-                    gcx, gcy = int(hit[0] + off[0]), int(hit[1] + off[1])
-                    gbox = (gcx - gw // 2, gcy - gh // 2, gcx + gw // 2, gcy + gh // 2)
+                    gbox = self._relative_box(hit, gate.get("offset", [0, 0]),
+                                              gate.get("size", [140, 44]))
                     ok = self.check_signal(img, gate["signal"], box=gbox)
                     self.log.info("gate %s @ %s => %s", gate["signal"], gbox, ok)
                     if not ok:
-                        raise TaskSkipped(
-                            gate.get("skip_reason", "前置条件不满足，跳过任务")
+                        # 有"已购买"参考串时三态判定：
+                        #   0/100 命中 -> 可买；5/100 命中 -> 确定已买（跳过）；
+                        #   都不中 -> 读数异常（判失败，绝不谎报"已购买"）
+                        sold_sig = gate.get("signal_sold")
+                        sold_ok = False
+                        if sold_sig:
+                            try:
+                                sold_ok = self.check_signal(img, sold_sig, box=gbox)
+                            except (FileNotFoundError, KeyError):
+                                sold_ok = False
+                                self.log.warning("缺少已购买参考模板 %s，无法区分'已购买'与'读数异常'", sold_sig)
+                        if sold_ok:
+                            self.log.info("gate 命中已购买参考 %s", sold_sig)
+                            raise TaskSkipped(gate.get("skip_reason", "已购买，跳过避免重复消费"))
+                        raise GameAborted(
+                            gate.get("unknown_reason", "限购读数无法识别（界面变化或位置偏移）")
                         )
                 if step.get("click", True):
                     # 命中后等列表惯性完全停稳再点，否则 tap 会被游戏当成"停止滚动"而丢失
@@ -553,6 +648,10 @@ class Engine:
     # ---------- 步骤执行 ----------
 
     def execute_step(self, step: dict) -> StepResult:
+        # 干跑：花钱的步骤（+号/确定购买）一律不执行，并立即结束本任务
+        if getattr(self, "dry_run", False) and step.get("danger"):
+            self.log.info("[DRY-RUN] 已到花钱步骤，停止（不点击）: %s", step.get("desc", ""))
+            raise DryRunStop(step.get("desc", ""))
         action = step["action"]
         desc = step.get("desc", action)
 
@@ -600,6 +699,32 @@ class Engine:
                 self.adb.tap(*step["at"])
                 time.sleep(interval)
             time.sleep(self.runtime["human_jitter"])
+
+        elif action == "collapse_drawers":
+            # 商城左侧是"手风琴"抽屉：展开哪一项会改变其余项的行高，
+            # 固定坐标/固定模板都会错位。所以先全部收起，再按折叠态导航。
+            # 判据：子项标记可见 = 该父项处于展开态 -> 再点父项收起。
+            pairs = [(self.load_template(d["parent"]), self.load_template(d["child"]),
+                      tuple(d.get("child_box", (0, 60, 260, 900))))
+                     for d in step["drawers"]]
+            for rnd in range(4):
+                expanded = False
+                for parent, child, cbox in pairs:
+                    img = self.shot()
+                    if template_match(img, child, threshold=0.9, step=1, search_box=cbox) is None:
+                        continue
+                    ph = template_match(img, parent, threshold=0.85, step=2, search_box=cbox)
+                    if ph is None:
+                        continue
+                    self.log.info("收起抽屉 %s @ %s（第%d轮）", self._tpl_name(step, parent), ph[:2], rnd + 1)
+                    self.adb.tap(ph[0], ph[1])
+                    time.sleep(1.2)
+                    expanded = True
+                    break
+                if not expanded:
+                    self.log.info("左侧抽屉已全部收起")
+                    return StepResult(True)
+            self.log.warning("抽屉可能未完全收起，继续后续导航")
 
         elif action == "ensure_task_page":
             # 小助手会"记住上次停在哪个页签"（上轮最后停在快捷领奖 -> 这轮一打开
@@ -801,6 +926,9 @@ class Engine:
                         self.log.info("[%s] %s", tid, result.reason)
                         return False
                     break
+                except DryRunStop:
+                    self.log.info("[%s] DRY-RUN 到达花钱步骤，任务结束（未产生消耗）", tid)
+                    return False
                 except TaskSkipped as exc:
                     # 前置条件不满足（如今日已购买），安全跳过，不算失败
                     self.log.info("[%s] 已完成，跳过任务: %s", tid, exc)

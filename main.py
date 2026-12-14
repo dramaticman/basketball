@@ -262,6 +262,8 @@ def main() -> int:
     ap.add_argument("--instance", help="多开实例 id（config.instances 里的 id）")
     ap.add_argument("--worker", action="store_true", help="队列模式：从 state/queue 取号循环执行")
     ap.add_argument("--capture-id", action="store_true", help="打开个人中心读 ID 并截图存档")
+    ap.add_argument("--dry-run-task", action="store_true",
+                    help="干跑：走到花钱步骤就停（不点+号/不点确定），用于验证定位与判定")
     ap.add_argument("-v", "--verbose", action="store_true", help="详细日志")
     args = ap.parse_args()
 
@@ -293,6 +295,10 @@ def main() -> int:
         tasks = [t for t in tasks if t["id"] in only]
         if not tasks:
             raise SystemExit(f"未知任务ID: {only}")
+
+    if getattr(args, "dry_run_task", False):
+        cfg["_dry_run"] = True          # Engine 构造时读取，所有实例生效
+        log.info("DRY-RUN 模式：花钱步骤只记录不点击")
 
     dev = cfg["device"]
     dev["serial"] = resolve_serial(cfg, args.instance, log)

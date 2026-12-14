@@ -265,6 +265,36 @@ signals:
     template: login_page.png
     box: [600, 350, 1050, 700]   # 模板 350x270，搜索框必须比模板大，否则永远匹配不到
     threshold: 0.8
+  # 商城"日限购: 0/100"与"日限购: 5/100"两个参考串（同一字体，位置随卡片偏移）
+  # 购买弹窗（居中固定）：价格行的金币图标 + 合计 1000
+  buy_coin:
+    desc: "购买弹窗价格行的金币图标（确认消耗的是金币不是券/钻）"
+    kind: template
+    template: buy_coin.png
+    box: [690, 500, 750, 560]
+    threshold: 0.9
+    step: 1
+  buy_total_1000:
+    desc: "购买弹窗合计 1000（5 个 x 200 金币）；数量没到 5 时不匹配"
+    kind: template
+    template: buy_total_1000.png
+    box: [850, 505, 935, 550]
+    threshold: 0.9
+    step: 1
+  limit_0of100:
+    desc: "蜂蜜柠檬x10 的日限购 0/100（今日未购买）"
+    kind: template
+    template: limit_0of100.png
+    box: [700, 300, 1200, 750]
+    threshold: 0.9
+    step: 1
+  limit_5of100:
+    desc: "日限购 5/100（今日已购买 5 个）；模板需在首次真实购买后采集"
+    kind: template
+    template: limit_5of100.png
+    box: [700, 300, 1200, 750]
+    threshold: 0.9
+    step: 1
   honey_unsold:
     desc: "蜂蜜柠檬×10 的'日限购: 0/100'（今日尚未购买）；已购买时显示 5/100 等，模板不匹配"
     kind: template
@@ -374,9 +404,12 @@ tasks:
       - {action: daily_guard, guard_key: "T4_buy", desc: "今日已买过则跳过（硬性防止重复消费）"}
       - {action: tap, at: [87, 495], wait: 1.5, expect_not: at_main, desc: "主界面 → 商城"}
       # 步骤1：点特惠商城，收起默认展开的抽屉（无校验，点击即完成）
-      - {action: navigate_until, template: "special_drawer.png",
-         search_box: [0, 60, 200, 850], threshold: 0.8, max_tries: 2,
-         desc: "点特惠商城收起默认抽屉"}
+      # 左侧是手风琴抽屉，展开项会改变其余项行高 —— 先全部收起，再按折叠态导航
+      - {action: collapse_drawers,
+         drawers: [{parent: special_drawer.png, child: sub_special.png},
+                   {parent: daily_drawer.png, child: daily_sub.png},
+                   {parent: player_drawer.png, child: sub_player.png}],
+         desc: "收起左侧所有抽屉"}
       # 步骤2：滚动找日常商城一级项，点击展开抽屉
       - {action: navigate_until, template: "daily_drawer.png",
          search_box: [0, 60, 200, 850], swipe: [95, 700, 95, 300],
@@ -395,18 +428,32 @@ tasks:
       # 小步慢滑：每次只滑 160px（约0.8行）+ 900ms 慢速 + 停稳0.6s 再检测，
       # 避免一次滑太多把蜂蜜柠檬撸过头（用户反馈滚动过快未识别）。
       # 搜索区限定第3列(x<1080)避免误匹配第4列的蜂蜜柠檬×1。
-      - {action: scroll_until, template: "honey_icon.png", direction: down,
+      # 蜂蜜柠檬有"×10（200金币）"和"×1（2红券+2蓝钻）"两张，瓶身一模一样，
+      # 只有 ×10 标签和价格行的金币图标能区分。三级闸门：
+      #   闸1 模板含 ×10（金币版 1.000 / 券版 0.859，阈值 0.93）
+      #   闸2 require 价格行必须是金币图标（金币版 1.000 / 券版 0.350）
+      #   闸3 购买弹窗里再核一次货币（见 steps 后续）
+      - {action: scroll_until, template: "honey_x10.png", direction: down,
          swipe: [915, 560, 915, 400], search_box: [790, 60, 1080, 520],
-         threshold: 0.65, step: 3, max_scroll: 12,
+         threshold: 0.93, fast_match: true, coarse: 4, max_scroll: 12,
          swipe_duration: 600, post_swipe_delay: 1.0, pre_click_delay: 1.2,
-         reset_swipe: [915, 300, 915, 700], reset_count: 18,
+         reset_swipe: [915, 300, 915, 700], reset_count: 18, reset_stable_px: 3.0,
+         require: [{template: shop_coin.png, offset: [-77, 161], size: [60, 44], threshold: 0.9}],
+         require_note: "价格行不是金币图标，可能命中到花券版的蜂蜜柠檬",
          click: true, double_click: true, click_offset: [0, 65],
-         gate: {signal: honey_unsold, offset: [19, 90], size: [150, 48], skip_reason: "日限购已非0/100（今日已购买），跳过以免重复消费1000金币"},
-         desc: "回顶部后小步慢滑，双击蜂蜜柠檬卡片中部；仅当'日限购0/100'才买（已购则跳过）"}
+         gate: {signal: limit_0of100, signal_sold: limit_5of100,
+                offset: [5, 76], size: [80, 28],
+                skip_reason: "日限购已非0/100（今日已购买），跳过以免重复消费1000金币",
+                unknown_reason: "日限购读数无法识别（既非0/100也非已购状态），按失败处理"},
+         desc: "归顶后小步慢滑找蜂蜜柠檬×10，核对金币价格后双击"}
       # 购买数量弹窗：默认数量1，点+号4次调到5（+号原图坐标 1185,326）
       - {action: detect, signal: purchase_dialog, required: true, desc: "确认购买数量弹窗已出现"}
-      - {action: tap_repeat, at: [1185, 326], times: 4, interval: 0.45, desc: "点+号4次：1→5"}
-      - {action: tap, at: [977, 735], wait: 2.0, desc: "点确定购买(200×5=1000金币)"}
+      # 闸3-a：弹窗里消耗的必须是金币（券/钻版会在这里被拦下）
+      - {action: detect, signal: buy_coin, required: true, desc: "核对消耗货币是金币"}
+      - {action: tap_repeat, at: [1185, 326], danger: true, times: 4, interval: 0.45, desc: "点+号4次：1→5"}
+      # 闸3-b：+4 之后合计必须是 1000，否则说明数量没点到位 -> 中止，绝不下单
+      - {action: detect, signal: buy_total_1000, required: true, desc: "核对合计=1000"}
+      - {action: tap, at: [977, 735], danger: true, wait: 2.0, desc: "点确定购买(200×5=1000金币)"}
       - {action: verify_popup, desc: "验证恭喜获得弹窗"}
       - {action: dismiss_popup, desc: "关闭弹窗"}
       # 购买成功后落每日标记，之后当天任何重复运行都会直接跳过

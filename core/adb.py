@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import logging
 import subprocess
 import time
 from pathlib import Path
@@ -23,6 +24,7 @@ class ADB:
         self.serial = serial
         self.adb_path = adb_path
         self.timeout = timeout
+        self.log = logging.getLogger("adb")
 
     def _run(self, args: list[str], *, capture: bool = False) -> subprocess.CompletedProcess:
         cmd = [self.adb_path, "-s", self.serial, *args]
@@ -103,6 +105,17 @@ class ADB:
         而原始像素只需 numpy 切片，几乎零成本。全量任务每号约 150 张截图，
         这一项直接决定单号是 15 分钟还是 6 分钟。
         """
+        r = self._run(["exec-out", "screencap"], capture=True)
+        if r.returncode == 0 and len(r.stdout) >= 1024:
+            return r.stdout
+        # adb 服务偶发掉线（MuMu 重启/端口占用），自动重连一次再试。
+        # 生产里多开跑几小时，这个自愈能救掉整批任务。
+        self.log.warning("截图失败(rc=%s, %d 字节)，尝试重连 %s", r.returncode, len(r.stdout), self.serial)
+        try:
+            self._run(["connect", str(self.serial)], capture=True)
+            time.sleep(0.5)
+        except Exception:  # noqa: BLE001 重连失败就按原错误抛
+            pass
         r = self._run(["exec-out", "screencap"], capture=True)
         if r.returncode != 0 or len(r.stdout) < 1024:
             raise ADBError(f"raw 截图失败: returncode={r.returncode}, bytes={len(r.stdout)}")
