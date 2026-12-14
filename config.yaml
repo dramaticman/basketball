@@ -281,17 +281,22 @@ signals:
     box: [850, 505, 935, 550]
     threshold: 0.9
     step: 1
-  limit_0of100:
+  # 日限购"分子那一位"（0=未购 / 5=已购）。不用整串 0/100：
+  # 两串只差一个字符，交叉分 0.878 vs 阈值 0.9，余量 0.02 太危险；
+  # 单字比对是 1.000 vs 0.663，余量 0.34。
+  limit_num_0:
+    desc: "日限购分子=0（今日未购买）"
     desc: "蜂蜜柠檬x10 的日限购 0/100（今日未购买）"
     kind: template
-    template: limit_0of100.png
+    template: limit_num_0.png
     box: [700, 300, 1200, 750]
     threshold: 0.9
     step: 1
-  limit_5of100:
+  limit_num_5:
+    desc: "日限购分子=5（今日已购买 5 个）"
     desc: "日限购 5/100（今日已购买 5 个）；模板需在首次真实购买后采集"
     kind: template
-    template: limit_5of100.png
+    template: limit_num_5.png
     box: [700, 300, 1200, 750]
     threshold: 0.9
     step: 1
@@ -441,8 +446,8 @@ tasks:
          require: [{template: shop_coin.png, offset: [-77, 161], size: [60, 44], threshold: 0.9}],
          require_note: "价格行不是金币图标，可能命中到花券版的蜂蜜柠檬",
          click: true, double_click: true, click_offset: [0, 65],
-         gate: {signal: limit_0of100, signal_sold: limit_5of100,
-                offset: [5, 76], size: [80, 28],
+         gate: {signal: limit_num_0, signal_sold: limit_num_5,
+                offset: [-15, 74], size: [44, 34],
                 skip_reason: "日限购已非0/100（今日已购买），跳过以免重复消费1000金币",
                 unknown_reason: "日限购读数无法识别（既非0/100也非已购状态），按失败处理"},
          desc: "归顶后小步慢滑找蜂蜜柠檬×10，核对金币价格后双击"}

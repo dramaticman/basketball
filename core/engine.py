@@ -832,6 +832,10 @@ class Engine:
         elif action == "detect":
             img = self.shot()
             hit = self.check_signal(img, step["signal"])
+            # 通过也要留痕：事后复盘"这道闸到底过没过"只能靠日志，
+            # 只有失败才打印的话，成功买入时看不出闸门是否真的执行过。
+            if hit:
+                self.log.info("detect %s => True（%s）", step["signal"], step.get("desc", ""))
             # wait_until：先给目标出现的宽限时间（如托管刚启动、计时面板有延迟），
             # 等待后再做 required/skip 判定，避免过早误判失败。
             if not hit and step.get("wait_until"):
