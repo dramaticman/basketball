@@ -268,6 +268,15 @@ class Engine:
             label = f"点 {at}"
         self._popup_count += 1
         self.log.info("关闭弹窗 [%s] %s（%s）", item.get("id"), item.get("desc", ""), label)
+        # 这里是"签到弹窗被清场逻辑顺手处理掉"的情况（切号进入游戏、或别的任务
+        # 的 ensure_main 先回主界面时都会遇到）。它确实点了签到，但 T2 自己
+        # 后面就再也看不到弹窗了 —— 把 T2 记为已完成，避免"明明签到成功却
+        # 记成跳过"的账实不符。
+        if item.get("id") == "signin_dialog":
+            try:
+                self.save_progress("T2")
+            except Exception:  # noqa: BLE001 记进度失败不影响主流程
+                pass
         time.sleep(self.runtime["popup_delay"] + random.uniform(0, self.runtime["human_jitter"]))
         return True
 
@@ -700,6 +709,18 @@ class Engine:
                 time.sleep(interval)
             time.sleep(self.runtime["human_jitter"])
 
+        elif action == "verify_buy_total":
+            # 购买弹窗的合计三态：ok(1000) -> 继续；short(200) -> 数量加不上去，
+            # 最常见原因是金币余额 < 1000（实测金币 139 时点 + 完全无响应）
+            # -> 记为 TaskSkipped 并写进进度文件，而不是当失败重试到崩。
+            img = self.shot()
+            if self.check_signal(img, step["ok"]):
+                self.log.info("合计校验通过: %s", step["ok"])
+                return StepResult(True)
+            if step.get("short") and self.check_signal(img, step["short"]):
+                raise TaskSkipped(step.get("short_reason", "数量不足/余额不足"))
+            raise GameAborted(f"合计异常：既非 {step['ok']} 也非 {step.get('short')}")
+
         elif action == "warmup_signin":
             # 签到弹窗只会在"从别的页面首次回到主界面"时弹出（实测：登录开屏 →
             # 活动大厅 → 返回主界面时出现）。而 T2 是第一个任务、又必须跳过
@@ -903,6 +924,19 @@ class Engine:
                 self.log.info("未见完成标志（判定为已领取）: %s", desc)
 
         elif action == "verify_popup":
+            # wait_until + tap_to_skip：抽奖后常先播"角色登场"全屏动画，
+            # 必须点一下才继续，之后才弹"恭喜获得"（实测 acc07 免费抽触发）。
+            # 直接要求弹窗会判定"未检测到预期的弹窗"而失败。
+            if step.get("wait_until"):
+                deadline = time.time() + float(step["wait_until"])
+                while time.time() < deadline:
+                    img2 = self.shot()
+                    if self.find_popup(img2) is not None or self.check_signal(img2, "popup_congrats"):
+                        break
+                    if step.get("tap_to_skip", True):
+                        self.log.info("等弹窗中：先点屏幕跳过/推进动画")
+                        self.adb.tap(*step.get("skip_tap", [800, 450]))
+                    time.sleep(1.6)
             if step.get("optional", False):
                 # 可选弹窗：没出现不算失败，返回 false 让任务安全跳过
                 img = self.shot()
@@ -971,8 +1005,9 @@ class Engine:
                     self.log.info("[%s] DRY-RUN 到达花钱步骤，任务结束（未产生消耗）", tid)
                     return False
                 except TaskSkipped as exc:
-                    # 前置条件不满足（如今日已购买），安全跳过，不算失败
+                    # 前置条件不满足（如今日已购买/金币不足），安全跳过，不算失败
                     self.log.info("[%s] 已完成，跳过任务: %s", tid, exc)
+                    self.record_skip(tid, str(exc))
                     return False
                 except (ADBError, GameAborted) as exc:
                     if attempt == self.runtime["max_retry"]:
@@ -1004,6 +1039,16 @@ class Engine:
             data["done"].append(task_id)
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         self.state_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def record_skip(self, task_id: str, reason: str) -> None:
+        """把'跳过原因'也落盘（不写进 done），便于次日/人工复盘账实一致。"""
+        try:
+            data = self.load_progress()
+            data.setdefault("skipped", {})[task_id] = reason
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            self.state_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:  # noqa: BLE001 记录失败不影响主流程
+            pass
 
     # ---------- 复盘素材采集 ----------
 
@@ -1040,9 +1085,12 @@ class Engine:
                       score=score, threshold=sig.get("threshold"))
 
     def save_error_screenshot(self, tag: str, step: int) -> None:
-        if not self.cfg["state"].get("screenshot_on_error", True):
+        # config 里可能没有 state 段（历史版本没写），必须用 .get 容错，
+        # 否则任何一次任务失败都会在"存异常截图"时再抛 KeyError，整个 worker 崩掉。
+        st = self.cfg.get("state") or {}
+        if not st.get("screenshot_on_error", True):
             return
-        d = self.base_dir / self.cfg["state"]["screenshot_dir"]
+        d = self.base_dir / st.get("screenshot_dir", "logs")
         d.mkdir(parents=True, exist_ok=True)
         name = f"error_{tag}_step{step}_{int(time.time())}.png"
         try:

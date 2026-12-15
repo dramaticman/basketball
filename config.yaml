@@ -274,6 +274,13 @@ signals:
     box: [690, 500, 750, 560]
     threshold: 0.9
     step: 1
+  buy_total_200:
+    desc: "购买弹窗合计 200（数量停在 1，通常是金币不足 1000 加不上数量）"
+    kind: template
+    template: buy_total_200.png
+    box: [850, 505, 935, 550]
+    threshold: 0.9
+    step: 1
   buy_total_1000:
     desc: "购买弹窗合计 1000（5 个 x 200 金币）；数量没到 5 时不匹配"
     kind: template
@@ -382,7 +389,7 @@ tasks:
       - {action: tap, at: [295, 635], wait: 1.5, desc: "二级菜单 → 每日礼包"}
       - {action: detect, signal: gift_claimed, skip_task: true, desc: "已领取则跳过"}
       - {action: tap, at: [575, 255], wait: 1.5, desc: "点击免费按钮"}
-      - {action: verify_popup, desc: "验证恭喜获得弹窗"}
+      - {action: verify_popup, wait_until: 16, tap_to_skip: true, desc: "验证恭喜获得弹窗（含角色登场动画等待）"}
       - {action: dismiss_popup, desc: "顶部正中关闭弹窗"}
 
   - id: T3
@@ -398,7 +405,7 @@ tasks:
       # 免费未刷新时按钮会变成"扭蛋券1 抽1次"，此时必须跳过整个任务，避免消耗玩家扭蛋券。
       - {action: detect, signal: free_draw_t3, skip_if_absent: true, desc: "无免费次数则跳过（避免消耗扭蛋券）"}
       - {action: tap, at: [1050, 780], wait: 1.5, desc: "点击免费抽奖（已确认免费可用）"}
-      - {action: verify_popup, desc: "验证恭喜获得弹窗"}
+      - {action: verify_popup, wait_until: 16, tap_to_skip: true, desc: "验证恭喜获得弹窗"}
       - {action: dismiss_popup, desc: "关闭弹窗"}
       - {action: back, desc: "返回扭蛋列表"}
 
@@ -459,7 +466,10 @@ tasks:
       - {action: detect, signal: buy_coin, required: true, desc: "核对消耗货币是金币"}
       - {action: tap_repeat, at: [1185, 326], danger: true, times: 4, interval: 0.45, desc: "点+号4次：1→5"}
       # 闸3-b：+4 之后合计必须是 1000，否则说明数量没点到位 -> 中止，绝不下单
-      - {action: detect, signal: buy_total_1000, required: true, desc: "核对合计=1000"}
+      # 合计校验三态：1000=正常继续；200=数量加不上去(金币不足) -> 跳过并记原因；其它=失败
+      - {action: verify_buy_total, ok: buy_total_1000, short: buy_total_200,
+         short_reason: "金币不足：数量停在 1（合计 200），余额不够 1000，跳过以免无效点击",
+         desc: "核对合计=1000（否则按金币不足跳过）"}
       - {action: tap, at: [977, 735], danger: true, wait: 2.0, desc: "点确定购买(200×5=1000金币)"}
       - {action: verify_popup, desc: "验证恭喜获得弹窗"}
       - {action: dismiss_popup, desc: "关闭弹窗"}
@@ -476,7 +486,7 @@ tasks:
       # "潜力券1 抽1次"，此时必须跳过整队任务，否则会消耗玩家的潜力券道具。
       - {action: detect, signal: free_draw, skip_if_absent: true, desc: "无免费次数则跳过（避免消耗潜力券）"}
       - {action: tap, at: [755, 780], wait: 1.5, desc: "点击免费抽1次（已确认免费可用）"}
-      - {action: verify_popup, desc: "验证恭喜获得弹窗"}
+      - {action: verify_popup, wait_until: 16, tap_to_skip: true, desc: "验证恭喜获得弹窗"}
       - {action: dismiss_popup, desc: "关闭弹窗"}
 
   - id: T6
