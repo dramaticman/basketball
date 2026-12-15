@@ -700,6 +700,43 @@ class Engine:
                 time.sleep(interval)
             time.sleep(self.runtime["human_jitter"])
 
+        elif action == "warmup_signin":
+            # 签到弹窗只会在"从别的页面首次回到主界面"时弹出（实测：登录开屏 →
+            # 活动大厅 → 返回主界面时出现）。而 T2 是第一个任务、又必须跳过
+            # ensure_main（否则清场会把弹窗顺手点掉、还记不到 T2 名下），
+            # 所以这里自己把"进入游戏 → 返回主界面"走掉，但绝不调用 dismiss_popups。
+            login_tap = step.get("login_tap", [800, 470])
+            deadline = time.time() + float(step.get("timeout", 35))
+            backs = 0
+            while time.time() < deadline:
+                img = self.shot()
+                if self.check_signal(img, "signin_dialog"):
+                    self.log.info("签到弹窗已出现")
+                    return StepResult(True)
+                if self.check_signal(img, "login_page"):
+                    self.log.info("在登录开屏页 → 点屏幕进入游戏")
+                    self.adb.tap(*login_tap)
+                    time.sleep(4.0)
+                    continue
+                if self.check_signal(img, "at_main"):
+                    # 已到主界面：给弹窗 2.4s 动画时间再判三次
+                    for _ in range(3):
+                        time.sleep(0.8)
+                        if self.check_signal(self.shot(), "signin_dialog"):
+                            self.log.info("签到弹窗已出现")
+                            return StepResult(True)
+                    self.log.info("已在主界面，本次未出现签到弹窗")
+                    return StepResult(True)
+                # 活动大厅等二级页：按返回（不碰弹窗）触发主界面弹窗
+                if backs < 6:
+                    self.back()
+                    backs += 1
+                    time.sleep(1.8)
+                else:
+                    break
+            self.log.info("预热结束：未见到签到弹窗（切页 %d 次）", backs)
+            return StepResult(True)
+
         elif action == "collapse_drawers":
             # 商城左侧是"手风琴"抽屉：展开哪一项会改变其余项的行高，
             # 固定坐标/固定模板都会错位。所以先全部收起，再按折叠态导航。

@@ -365,6 +365,8 @@ tasks:
     enabled: true
     skip_ensure_main: true            # 签到弹窗出现时不能先返回主界面（会被关掉）
     steps:
+      # 签到弹窗只在"回到主界面"时出现；先导到该状态（warmup 不清场、不点弹窗）
+      - {action: warmup_signin, timeout: 35, desc: "登录开屏/活动大厅 → 主界面，等签到弹窗出现"}
       - {action: detect, signal: signin_dialog, skip_if_absent: true, desc: "有签到弹窗才签到，无则跳过"}
       - {action: tap, at: [1375, 745], wait: 1.5, no_dismiss: true, desc: "点击签到按钮（不清场，保留恭喜获得给下一步关闭）"}
       - {action: verify_popup, optional: true, desc: "验证恭喜获得（已签到则安全跳过）"}
