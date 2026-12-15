@@ -693,6 +693,16 @@ class Engine:
             if hit:
                 self.log.info("条件命中，点击: %s", desc)
                 self.tap(step["at"], step.get("wait"))
+                # verify_gone：点完按钮应当消失（被领取/被消费）。若 1.2s 后还在，
+                # 说明这一下被页面切换动画/过渡吃掉了 —— 再点，最多 N 次。
+                # 实测 12-15 新号：同一坐标手动点成功，T7 脚本点却没领到。
+                for _try in range(int(step.get("verify_gone", 0))):
+                    time.sleep(1.2)
+                    if not self.check_signal(self.shot(), step["signal"]):
+                        self.log.info("按钮已消失（点击生效）")
+                        break
+                    self.log.info("按钮仍在，补点第 %d 次", _try + 1)
+                    self.tap(step["at"], step.get("wait"))
             else:
                 self.log.info("条件未命中（已等待 %.1fs），跳过: %s", wait, desc)
             # no_dismiss：保留点击后弹出的"恭喜获得"，交给后续 check_popup 当完成标志
