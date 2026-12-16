@@ -727,9 +727,17 @@ class Engine:
             if self.check_signal(img, step["ok"]):
                 self.log.info("合计校验通过: %s", step["ok"])
                 return StepResult(True)
+            # 跳过前先把购买弹窗关掉，否则弹窗会留在屏幕上卡住后续任务
+            close_at = step.get("close_at") or [1379, 123]
+            self.adb.tap(*close_at)
+            time.sleep(0.8)
             if step.get("short") and self.check_signal(img, step["short"]):
                 raise TaskSkipped(step.get("short_reason", "数量不足/余额不足"))
-            raise GameAborted(f"合计异常：既非 {step['ok']} 也非 {step.get('short')}")
+            # 其它非 1000 的合计（如余额只能买 2 个 -> 合计 400）也属"买不满 5 个"，
+            # 是资源不足不是程序错误：跳过并记原因，不要当失败反复重试。
+            # 实测 12-16 acc08：金币 439，+4 后数量只到 2、合计 400。
+            raise TaskSkipped(step.get("partial_reason",
+                "金币不足/数量受限：合计非 1000（数量加不到 5 个），已跳过以免误购少于 5 个"))
 
         elif action == "warmup_signin":
             # 签到弹窗只会在"从别的页面首次回到主界面"时弹出（实测：登录开屏 →
