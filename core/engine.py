@@ -758,13 +758,18 @@ class Engine:
                     time.sleep(4.0)
                     continue
                 if self.check_signal(img, "at_main"):
-                    # 已到主界面：给弹窗 2.4s 动画时间再判三次
-                    for _ in range(3):
+                    # 已到主界面：签到弹窗是延迟弹出的。12-17 实测两号都在回到
+                    # 主界面后约 15s 才出现（原来只等 2.4s → 判"没有弹窗"，然后
+                    # T1 的 ensure_main 清场把它顺手点掉，T2 永远记成"未检测到"）。
+                    # 这里最多等 main_wait 秒，每秒查一次。
+                    main_wait = float(step.get("main_wait", 20))
+                    deadline2 = time.time() + main_wait
+                    while time.time() < deadline2:
                         time.sleep(0.8)
                         if self.check_signal(self.shot(), "signin_dialog"):
                             self.log.info("签到弹窗已出现")
                             return StepResult(True)
-                    self.log.info("已在主界面，本次未出现签到弹窗")
+                    self.log.info("已在主界面，等待 %.0fs 未出现签到弹窗", main_wait)
                     return StepResult(True)
                 # 活动大厅等二级页：按返回（不碰弹窗）触发主界面弹窗
                 if backs < 6:
