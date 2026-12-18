@@ -174,7 +174,7 @@ def main() -> int:
     ap.add_argument("--status", action="store_true", help="只看今日进度，不启动")
     ap.add_argument("--instance", help="只跑指定实例")
     ap.add_argument("--parallel", type=int, help="并发实例数（覆盖 config.max_parallel）")
-    ap.add_argument("--stagger", type=float, default=90.0, help="worker 启动间隔秒数")
+    ap.add_argument("--stagger", type=float, default=10.0, help="worker 启动间隔秒数（默认 10）")
     ap.add_argument("--timeout", type=float, default=60.0, help="单实例超时分钟数")
     ap.add_argument("--only", help="只跑指定任务ID，透传给 worker")
     ap.add_argument("--reset", action="store_true", help="每个号清空当日断点重跑")
