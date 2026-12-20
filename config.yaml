@@ -538,32 +538,46 @@ tasks:
     name: "活动奖励领取（每日/成长/快捷）"
     enabled: true
     steps:
-      # 小助手位于 (1415~1548, 807~889)，中心约 (1480,855)。点 1520 会偏到图标边缘点不进。
       - {action: tap, at: [1480, 858], wait: 2.4, expect_not: at_main, desc: "主界面右下'小助手' → 任务页"}
       - {action: detect, signal: task_page, required: true, desc: "确认进入小助手任务页"}
 
       # ===== 每日任务 =====
-      # 小助手默认打开"每日任务"页；不强制导航（抽屉状态多变，强导航反而会把页面点跑）。
-      # 有"一键领取"就点，没有就说明今日无待领，安全跳过。
-      - {action: tap_if, signal: claim_text, at: [1152, 325], no_dismiss: true, wait_until: 3.0,
-         verify_gone: 3,  # 点完"一键领取"必须消失；还在就补点（防切换动画吃掉点击）
-         desc: "每日任务：有'一键领取'则点"}
+      # 页面标记驱动：小助手会记住上次页签（可能是快捷领奖/成长任务），
+      # 不再假设默认就在每日任务页；不在就按模板点页签，每轮复核标记。
+      - {action: goto_task_page, marker: page_daily.png, rows: [task_row_daily.png],
+         marker_box: [0, 0, 1600, 900], row_box: [0, 60, 300, 900],
+         anchors: [task_menu_blue.png, task_menu.png], anchor_box: [0, 60, 300, 900],
+         desc: "确保停在每日任务页"}
+      # 点"一键领取"：全精度取按钮真实位置再点（不再用固定坐标）；
+      # 点完必须按钮消失或弹恭喜获得，否则明确失败，不再把"没点到"当"已领取"。
+      - {action: tap_claim, template: claim_text.png, search_box: [950, 80, 1400, 450],
+         threshold: 0.75, wait_until: 3.0, verify_gone: 2, wait: 1.2,
+         require_marker: page_daily.png, require_box: [0, 0, 1600, 900],
+         desc: "每日任务：有'一键领取'则点（点模板命中位置）"}
       - {action: check_popup, desc: "每日任务完成标志（恭喜获得；已领则不弹）"}
 
       # ===== 成长任务 =====
-      - {action: tap_anchor, anchors: [task_menu_blue.png, task_menu.png], row_offset: [9, 170],
-         threshold: 0.86, wait: 1.8, desc: "点二级成长任务（锚点+偏移）"}
-      - {action: tap_if, signal: claim_growth, at: [1152, 325], no_dismiss: true, wait_until: 2.5,
-         desc: "成长任务：有'一键领取'则点（按钮样式不同）"}
+      - {action: goto_task_page, marker: page_growth_text.png, rows: [task_row_growth.png],
+         marker_box: [500, 100, 1450, 400], row_box: [0, 60, 300, 900],
+         desc: "切到成长任务页"}
+      - {action: tap_claim, template: claim_growth.png, search_box: [900, 80, 1400, 500],
+         threshold: 0.78, wait_until: 2.0, verify_gone: 1, wait: 1.2,
+         require_marker: page_growth_text.png, require_box: [500, 100, 1450, 400],
+         desc: "成长任务：有'一键领取'则点（无按钮则跳过）"}
       - {action: check_popup, desc: "成长任务完成标志"}
 
       # ===== 快捷领奖 =====
-      - {action: tap, at: [140, 531], wait: 1.8, desc: "点一级快捷领奖"}
-      - {action: tap_if, signal: claim_text, at: [1152, 142], no_dismiss: true, wait_until: 2.5,
-         desc: "快捷领奖：有'一键领取'则点（位于页面顶部）"}
+      - {action: goto_task_page, marker: page_quick_text.png, rows: [task_row_quick.png],
+         marker_box: [240, 120, 1300, 860], row_box: [0, 60, 300, 900],
+         desc: "切到快捷领奖页"}
+      - {action: tap_claim, template: claim_text.png, search_box: [950, 80, 1400, 450],
+         threshold: 0.75, wait_until: 2.5, verify_gone: 2, wait: 1.2,
+         require_marker: page_quick_text.png, require_box: [240, 120, 1300, 860],
+         desc: "快捷领奖：有'一键领取'则点（点模板命中位置）"}
       - {action: check_popup, desc: "快捷领奖完成标志"}
 
-      # 收尾：切回每日任务，让下一轮打开小助手时默认停在这一页（它是领取入口）
-      - {action: tap_anchor, anchors: [task_menu_blue.png, task_menu.png], row_offset: [9, 93],
-         threshold: 0.86, wait: 1.5, optional: true, desc: "收尾切回每日任务页"}
+      # 收尾：切回每日任务页并校验（soft：失败只告警不拖垮；下次进入也会先判页面）
+      - {action: goto_task_page, marker: page_daily.png, rows: [task_row_daily.png],
+         marker_box: [0, 0, 1600, 900], row_box: [0, 60, 300, 900],
+         soft: true, desc: "收尾切回每日任务页"}
 

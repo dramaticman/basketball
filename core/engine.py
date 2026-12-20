@@ -826,62 +826,119 @@ class Engine:
                     return StepResult(True)
             self.log.warning("抽屉可能未完全收起，继续后续导航")
 
-        elif action == "ensure_task_page":
-            # 小助手会"记住上次停在哪个页签"（上轮最后停在快捷领奖 -> 这轮一打开
-            # 还是快捷领奖，于是"每日任务"的一键领取根本不在当前页）。
-            # 所以先看页面标记，不在就按"任务锚点 -> 兄弟行"逐步点，每一步都复核标记。
-            # marker 可选：某些页面找不到"各账号都一致"的标记（成长任务页随等级变化），
-            # 传空则退化为"尽力点击、不校验"，避免标记失配导致整任务误判失败。
-            has_marker = bool(step.get("marker"))
-            marker = self.load_template(step["marker"]) if has_marker else None
-            # 默认全屏找标记：标记可能出现在页面任意高度（成长页在 y~730），
-            # 用小框会把"已经在目标页"误判成"不在"，然后在页面上乱点。
+        elif action == "goto_task_page":
+            # 页面标记驱动切页：先认目标页标记；不在就点目标页签（用模板命中点，
+            # 不用固定坐标）；看不到页签就点"任务"一级菜单（白底=快捷领奖页折叠态，
+            # 点它切回任务；蓝底=已展开，点它展开/收起子菜单）。每轮都复核标记。
+            # 解决：小助手记住上次页签导致"以为在每日任务、实际在快捷领奖"。
+            marker_name = step["marker"]
+            marker = self.load_template(marker_name)
             mbox = tuple(step.get("marker_box", (0, 0, 1600, 900)))
-            # 锚点也可能有蓝底/白底两种外观（"任务"行选中与否），两个都试
-            anchor_names = step.get("anchors") or [step["anchor"]]
-            anchor_tpls = [(n, self.load_template(n)) for n in anchor_names]
-            abox = tuple(step.get("anchor_box", (0, 130, 260, 320)))
-            offset = step.get("row_offset", [0, 0])
-            th = float(step.get("threshold", 0.88))
             mth = float(step.get("marker_threshold", 0.85))
-
-            def on_page() -> bool:
-                if marker is None:
-                    return False      # 无标记时不做判定，流程走"点一次即可"
-                return template_match(self.shot(), marker, threshold=mth,
-                                      step=2, search_box=mbox) is not None
-
-            if on_page():
-                self.log.info("已在目标页（%s）", desc)
-                return StepResult(True)
-            if marker is None:
-                # 无标记：点锚点展开 + 点目标行，一次到位，不判定
-                hit = self._find_anchor(anchor_tpls, th, abox)
-                if not hit:
-                    raise GameAborted(f"找不到任务锚点: {anchor_names}（{desc}）")
-                self.adb.tap(hit[0], hit[1])
-                time.sleep(float(step.get("wait", 1.6)))
-                tx, ty = int(hit[0] + offset[0]), int(hit[1] + offset[1])
-                self.tap([tx, ty], step.get("wait", 1.5))
-                self.log.info("已点击目标页签 (%d,%d)（无标记校验）", tx, ty)
-                return StepResult(True)
-            for i in range(3):
-                hit = self._find_anchor(anchor_tpls, th, abox)
-                if not hit:
-                    raise GameAborted(f"找不到任务锚点: {anchor_names}（{desc}）")
-                self.log.info("展开抽屉: 点锚点 %s", hit[:2])
-                self.adb.tap(hit[0], hit[1])
-                time.sleep(float(step.get("wait", 1.8)))
-                if on_page():
-                    self.log.info("已在目标页（%s）", desc)
+            row_names = list(step.get("rows") or ([step["row"]] if step.get("row") else []))
+            row_tpls = [(n, self.load_template(n)) for n in row_names]
+            rbox = tuple(step.get("row_box", (0, 60, 300, 900)))
+            rth = float(step.get("row_threshold", 0.88))
+            anchor_names = list(step.get("anchors") or ["task_menu_blue.png", "task_menu.png"])
+            abox = tuple(step.get("anchor_box", (0, 60, 300, 900)))
+            ath = float(step.get("anchor_threshold", 0.82))
+            wait = float(step.get("wait", 1.5))
+            max_tries = int(step.get("max_tries", 5))
+            for attempt in range(1, max_tries + 1):
+                img = self.shot()
+                if template_match_fast(img, marker, threshold=mth, search_box=mbox, coarse=2) is not None:
+                    self.log.info("已在目标页 [%s]（%s）", marker_name, desc)
                     return StepResult(True)
-                tx, ty = int(hit[0] + offset[0]), int(hit[1] + offset[1])
-                self.log.info("点目标页签: (%d,%d)", tx, ty)
-                self.tap([tx, ty], step.get("wait", 1.5))
-                if on_page():
-                    self.log.info("已切到目标页（%s）", desc)
-                    return StepResult(True)
-            raise GameAborted(f"未能切到目标页（{desc}）")
+                hit = None
+                hit_name = ""
+                for rn, rt in row_tpls:
+                    h = template_match_fast(img, rt, threshold=rth, search_box=rbox, coarse=2)
+                    if h:
+                        hit, hit_name = h, rn
+                        break
+                if hit:
+                    self.log.info("点击页签 %s @ (%d,%d)（第%d次，%s）", hit_name, hit[0], hit[1], attempt, desc)
+                    self.adb.tap(hit[0], hit[1])
+                    time.sleep(wait)
+                    continue
+                anchor_hit = None
+                anchor_name = ""
+                for an in anchor_names:
+                    h = template_match_fast(img, self.load_template(an), threshold=ath, search_box=abox, coarse=2)
+                    if h:
+                        anchor_hit, anchor_name = h, an
+                        break
+                if anchor_hit:
+                    self.log.info("点击任务菜单锚点 %s @ (%d,%d)（第%d次，%s）",
+                                  anchor_name, anchor_hit[0], anchor_hit[1], attempt, desc)
+                    self.adb.tap(anchor_hit[0], anchor_hit[1])
+                    time.sleep(wait)
+                    continue
+                self.log.warning("尚未到目标页 [%s] 且找不到可点元素，等待重试（第%d次，%s）",
+                                 marker_name, attempt, desc)
+                time.sleep(wait)
+            if step.get("soft"):
+                self.log.warning("未能切到目标页 [%s]，按 soft 继续（%s）", marker_name, desc)
+                return StepResult(True)
+            raise GameAborted(f"未能切到目标页 [{marker_name}]（{desc}）")
+
+        elif action == "tap_claim":
+            # 领取按钮专用：全精度定位按钮真实位置再点（不再用固定坐标）；
+            # 按钮存在→必须点到它消失/出现恭喜获得，否则报失败，绝不谎报"已领取"；
+            # 按钮一开始就不存在→才判定"已领取，跳过"。require_marker 防止在错页面点。
+            tpl_name = step["template"]
+            tpl = self.load_template(tpl_name)
+            box = tuple(step.get("search_box", (0, 0, 1600, 900)))
+            th = float(step.get("threshold", 0.8))
+            wait_until = float(step.get("wait_until", 2.0))
+            verify_tries = int(step.get("verify_gone", 1))
+            click_wait = float(step.get("wait", 1.2))
+            req_marker = step.get("require_marker")
+            if req_marker:
+                mimg = self.shot()
+                mbox = tuple(step.get("require_box", (0, 0, 1600, 900)))
+                if template_match_fast(mimg, self.load_template(req_marker),
+                                       threshold=float(step.get("require_threshold", 0.85)),
+                                       search_box=mbox, coarse=2) is None:
+                    raise GameAborted(f"不在目标页 [{req_marker}]，拒绝点击（{desc}）")
+            deadline = time.time() + wait_until
+            hit = None
+            while True:
+                img = self.shot()
+                hit = template_match(img, tpl, threshold=th, step=1, search_box=box)
+                if hit is not None or time.time() >= deadline:
+                    break
+                time.sleep(0.4)
+            if hit is None:
+                self.log.info("未发现 %s（按钮不存在，按已领取跳过）: %s", tpl_name, desc)
+                return StepResult(True)
+            clicked = False
+            for k in range(verify_tries + 1):
+                img = self.shot()
+                if self.check_signal(img, "popup_congrats"):
+                    self.log.info("已出现恭喜获得，停止补点: %s", desc)
+                    break
+                hit = template_match(img, tpl, threshold=th, step=1, search_box=box)
+                if hit is None:
+                    if clicked:
+                        self.log.info("按钮已消失（点击生效）: %s", desc)
+                    break
+                if k > 0:
+                    self.log.info("按钮仍在，补点第 %d 次: %s", k, desc)
+                self.log.info("点击 %s @ (%d,%d) score=%.3f: %s", tpl_name, hit[0], hit[1], hit[2], desc)
+                self.tap([hit[0], hit[1]], click_wait)
+                clicked = True
+                time.sleep(0.6)
+            final = self.shot()
+            still = template_match(final, tpl, threshold=th, step=1, search_box=box)
+            congrats = self.check_signal(final, "popup_congrats")
+            if still is not None and not congrats:
+                raise GameAborted(f"点击后按钮仍存在（未领取成功，拒绝当作已领取）: {desc}")
+            if still is None:
+                self.log.info("确认按钮已消失: %s", desc)
+            else:
+                self.log.info("恭喜获得已出现（确认领取生效）: %s", desc)
+            return StepResult(True)
 
         elif action == "tap_anchor":
             # 用"位置稳定、外观唯一"的元素做锚点（如蓝色选中的"任务"行），
