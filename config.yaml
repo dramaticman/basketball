@@ -6,8 +6,8 @@
 
 device:
   serial: "127.0.0.1:16384"   # 单实例模式用；多开时由 instances[].muum_index 自动发现端口覆盖
-  adb_path: "C:\\MyApp\\MuMuPlayer\\nx_device\\15.0\\shell\\adb.exe"
-  muum_manager: "C:\\MyApp\\MuMuPlayer\\nx_main\\MuMuManager.exe"
+  adb_path: "D:\\Program Files\\Netease\\MuMu\\nx_device\\12.0\\shell\\adb.exe"
+  muum_manager: "D:\\Program Files\\Netease\\MuMu\\nx_main\\MuMuManager.exe"
   package: "com.dyyfgame.kuroko.yofun.mumu"
   width: 1600          # 游戏横屏后的截图宽度（所有坐标/模板的基准）
   height: 900          # 游戏横屏后的截图高度
@@ -123,6 +123,21 @@ popups:
       desc: "赛季重置弹窗：点击屏幕继续"
       signal: season_dialog
       close: {type: tap, at: [800, 846]}
+      auto_close: true
+    - id: season_hotzone
+      desc: "新赛季开启弹窗（签到后概率出现，非必现）：必须点'进入赛季热区系统'进入才能继续"
+      signal: season_hotzone
+      close: {type: tap, at: [800, 713]}
+      auto_close: true
+    - id: hotzone_tutorial
+      desc: "新赛季热区引导教程（热区培养/赛季技能共 4 页：右下'下一步'/'确认'；每页点同一位置直到进入重置说明）"
+      signal: hotzone_tutorial
+      close: {type: tap, at: [1419, 718]}
+      auto_close: true
+    - id: hotzone_reset
+      desc: "新赛季热区重置说明弹窗（'热区养成已重置/技能养成已重置'）：点击空白区域继续"
+      signal: hotzone_reset
+      close: {type: tap, at: [800, 810]}
       auto_close: true
     - id: guide_dialog
       desc: "玩法介绍弹窗：下一步"
@@ -293,7 +308,7 @@ signals:
   # 单字比对是 1.000 vs 0.663，余量 0.34。
   limit_num_0:
     desc: "日限购分子=0（今日未购买）"
-    desc: "蜂蜜柠檬x10 的日限购 0/100（今日未购买）"
+    desc: "蜂蜜柠檬x10 的日限购 0/100（今日未购买）；2026-12-20 本机重采（旧模板本机实测仅 0.862 未过 0.9，新模板 1.000）"
     kind: template
     template: limit_num_0.png
     box: [700, 300, 1200, 750]
@@ -315,6 +330,24 @@ signals:
     threshold: 0.985             # 实测真实画面：0/100=1.000，5/100=0.966（此前用缩放截图误测为0.83）
                                  # 取0.985 才能拦住 5/100；再配合 T4 的 daily_guard 硬保险
     step: 1                      # 限定小区域时 step2 会错位1px，必须 step1（区域小不影响速度）
+  season_hotzone:
+    desc: "新赛季开启弹窗的'进入赛季热区系统>>'绿色按钮（2026-12-20 采集；真机实测 0.992，原图 1.000）"
+    kind: template
+    template: season_hotzone.png
+    box: [610, 663, 990, 763]   # 380x100=38000≤40000，走全精度匹配
+    threshold: 0.82
+  hotzone_tutorial:
+    desc: "新赛季热区引导教程底部的'点击空白区域继续'提示条（4 页教程均出现；实测 1.000，重置说明页 0.284、热区主页 0.375）"
+    kind: template
+    template: hotzone_tutorial.png
+    box: [640, 765, 1010, 860]   # 370x95=35150≤40000，走全精度匹配
+    threshold: 0.8
+  hotzone_reset:
+    desc: "新赛季热区重置说明弹窗（'热区养成已重置/技能养成已重置'面板；实测 1.000，其它画面 ≤0.143）"
+    kind: template
+    template: hotzone_reset.png
+    box: [700, 280, 1400, 680]
+    threshold: 0.8
   season_dialog:
     desc: "赛季重置弹窗：底部'点击屏幕继续'"
     kind: template
