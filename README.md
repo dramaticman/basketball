@@ -1,4 +1,4 @@
-# 黑子的篮球：街头对决 — 每日任务脚本
+# 模拟器每日任务自动化脚本
 
 基于 ADB + 图像识别的 MuMu 模拟器每日任务自动化脚本。
 
@@ -210,9 +210,9 @@ ID 识别用 0-9 字形模板做滑动匹配（`core/digitocr.py`）。
 生成/补齐模板：
 ```bash
 python main.py --instance inst0 --capture-id      # 打开个人中心读 ID 并存图
-python tools/build_digit_templates.py --shot logs/capture/id_xxx.png:30790421
+python tools/build_digit_templates.py --shot logs/capture/id_xxx.png:12345678
 ```
-两个号的 ID 合起来覆盖 0-9 即可（30790421 覆盖 0-4/7/9，7187965 覆盖 5/6/8）。
+两个号的 ID 合起来覆盖 0-9 即可（上面 12345678 仅为格式示例，请换成实际读出的 ID）。
 
 ### 去重与失败标记
 - **一次启动内**：队列 + 跨进程锁，一个号只会被一个实例跑一次
