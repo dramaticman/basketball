@@ -482,6 +482,7 @@ tasks:
          threshold: 0.93, fast_match: true, coarse: 4, max_scroll: 12,
          swipe_duration: 600, post_swipe_delay: 1.0, pre_click_delay: 1.2,
          reset_swipe: [915, 300, 915, 700], reset_count: 18, reset_stable_px: 3.0,
+         reset_confirm: 2, reset_confirm_delay: 0.3, post_swipe_confirm: 2,
          require: [{template: shop_coin.png, offset: [-77, 161], size: [60, 44], threshold: 0.9}],
          require_note: "价格行不是金币图标，可能命中到花券版的蜂蜜柠檬",
          click: true, double_click: true, click_offset: [0, 65],

@@ -191,6 +191,35 @@ class Engine:
             cnt += 1
         return total / max(1, cnt)
 
+    def _wait_settled(self, min_wait: float = 0.0, stable_px: float = 3.0,
+                      confirm: int = 2, interval: float = 0.25,
+                      timeout: float = 3.5) -> tuple[Image, bool]:
+        """等滚动惯性/回弹真正停下来：连续 confirm 次相邻帧差 <= stable_px。
+
+        为什么不能只比较"滑动前后的两帧"：列表在顶部被下拉会回弹、滑动后还有
+        惯性，某一瞬间的画面可能恰好回到与之前相同的位置（相位巧合），单次比较
+        会提前判"静止"，之后列表继续滑动，导致模板命中点漂移、相对位置上的
+        日限购读数错位。这里改成滑动后再连续确认。
+        返回 (最后一帧, 是否确认为静止)。
+        """
+        if min_wait > 0:
+            time.sleep(min_wait)
+        deadline = time.time() + timeout
+        prev = self.shot()
+        quiet = 0
+        while time.time() < deadline:
+            time.sleep(interval)
+            cur = self.shot()
+            diff = self._frame_diff(prev, cur)
+            prev = cur
+            if diff <= stable_px:
+                quiet += 1
+                if quiet >= confirm:
+                    return cur, True
+            else:
+                quiet = 0
+        return prev, False
+
     @staticmethod
     def _tpl_name(step, tpl) -> str:
         return getattr(tpl, "name", "?")
@@ -505,27 +534,31 @@ class Engine:
         # 先回到列表顶部（固定起点）
         # 老做法：固定拖 reset_count 次。问题是不知道到底到没到顶——
         # 列表比 N 屏长就归不了顶，起点偏一行，后面整体偏位、模板全失配。
-        # 新做法：拖到"画面不再变化"就停（stable_px 像素差阈值），既准又快。
+        # 新做法：拖到画面连续静止才停（stable_px 像素差阈值 + 连续 confirm 次确认）。
+        # 只比较"滑动前后两帧"不够：顶部下拉的回弹/惯性可能恰好回到同一相位，
+        # 单次判定会提前结束，等真正要找商品时列表还在动，命中位置漂移、读数错位。
         reset_swipe = step.get("reset_swipe")
         if reset_swipe:
             n = int(step.get("reset_count", 12))
             stable_px = float(step.get("reset_stable_px", 3.0))
-            prev = None
-            moved = 0
+            confirm = int(step.get("reset_confirm", 2))
+            confirm_delay = float(step.get("reset_confirm_delay", 0.3))
             for i in range(n):
                 before = self.shot()
                 self.swipe(reset_swipe)
-                time.sleep(0.45)
-                after = self.shot()
+                after, still = self._wait_settled(
+                    min_wait=0.45, stable_px=stable_px,
+                    confirm=confirm, interval=confirm_delay,
+                )
                 diff = self._frame_diff(before, after)
                 moved = i + 1
-                if diff <= stable_px:
-                    self.log.info("归顶完成：拖 %d 次后画面不再变化（差 %.1f）", moved, diff)
+                if still and diff <= stable_px:
+                    self.log.info("归顶完成：拖 %d 次后画面连续静止（差 %.1f）", moved, diff)
                     break
-                prev = after
+                if diff <= stable_px:
+                    self.log.info("归顶拖 %d 次：滑动前后看似没变（差 %.1f）但还没停稳，继续拖", moved, diff)
             else:
                 self.log.warning("归顶：拖满 %d 次画面仍在动（可能列表很长）", n)
-            time.sleep(0.3)
 
         fast_match = bool(step.get("fast_match"))
         coarse = int(step.get("coarse", 4))
@@ -609,7 +642,12 @@ class Engine:
             if i < max_scroll:
                 self.swipe(swipe, int(swipe_dur) if swipe_dur else None)
                 self.log.debug("下滑 %d/%d", i + 1, max_scroll)
-                time.sleep(post_delay)  # 等惯性滚动停稳，避免误判/滑过头
+                # 等惯性滚动停稳再检测：固定 post_delay 遇到滚动阻尼变化时会
+                # 在滑动途中截图（命中点漂移、日限购读数错位），改为等画面连续静止
+                self._wait_settled(min_wait=min(post_delay, 0.6),
+                                   stable_px=float(step.get("post_swipe_stable_px", 3.0)),
+                                   confirm=int(step.get("post_swipe_confirm", 2)),
+                                   interval=float(step.get("post_swipe_confirm_delay", 0.25)))
 
         raise GameAborted(
             f"下滑 {max_scroll} 次仍未找到模板 {step['template']}，可能活动已到期或界面变化"
