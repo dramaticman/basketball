@@ -410,7 +410,6 @@ tasks:
       - {action: detect, signal: signin_dialog, skip_if_absent: true, desc: "有签到弹窗才签到，无则跳过"}
       - {action: tap, at: [1375, 745], wait: 1.5, no_dismiss: true, desc: "点击签到按钮（不清场，保留恭喜获得给下一步关闭）"}
       - {action: verify_popup, optional: true, desc: "验证恭喜获得（已签到则安全跳过）"}
-      - {action: dismiss_popup, desc: "关闭恭喜获得弹窗"}
       - {action: close_popup, popup: signin_dialog, desc: "关闭签到弹窗本体（右上角X）"}
 
   - id: T1
@@ -423,7 +422,6 @@ tasks:
       - {action: detect, signal: gift_claimed, skip_task: true, desc: "已领取则跳过"}
       - {action: tap, at: [575, 255], wait: 1.5, desc: "点击免费按钮"}
       - {action: verify_popup, wait_until: 16, tap_to_skip: true, desc: "验证恭喜获得弹窗（含角色登场动画等待）"}
-      - {action: dismiss_popup, desc: "顶部正中关闭弹窗"}
 
   - id: T3
     name: "每日抽奖（心愿扭蛋）"
@@ -439,7 +437,6 @@ tasks:
       - {action: detect, signal: free_draw_t3, skip_if_absent: true, desc: "无免费次数则跳过（避免消耗扭蛋券）"}
       - {action: tap, at: [1050, 780], wait: 1.5, desc: "点击免费抽奖（已确认免费可用）"}
       - {action: verify_popup, wait_until: 16, tap_to_skip: true, desc: "验证恭喜获得弹窗"}
-      - {action: dismiss_popup, desc: "关闭弹窗"}
       - {action: back, desc: "返回扭蛋列表"}
 
   - id: T4
@@ -505,7 +502,6 @@ tasks:
          desc: "核对合计=1000（否则按金币不足跳过）"}
       - {action: tap, at: [977, 735], danger: true, wait: 2.0, desc: "点确定购买(200×5=1000金币)"}
       - {action: verify_popup, desc: "验证恭喜获得弹窗"}
-      - {action: dismiss_popup, desc: "关闭弹窗"}
       # 购买成功后落每日标记，之后当天任何重复运行都会直接跳过
       - {action: daily_mark, guard_key: "T4_buy", desc: "记录今日已购买"}
 
@@ -520,7 +516,6 @@ tasks:
       - {action: detect, signal: free_draw, skip_if_absent: true, desc: "无免费次数则跳过（避免消耗潜力券）"}
       - {action: tap, at: [755, 780], wait: 1.5, desc: "点击免费抽1次（已确认免费可用）"}
       - {action: verify_popup, wait_until: 16, tap_to_skip: true, desc: "验证恭喜获得弹窗"}
-      - {action: dismiss_popup, desc: "关闭弹窗"}
 
   - id: T6
     name: "每日集训营训练"

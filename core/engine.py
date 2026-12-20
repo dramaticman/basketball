@@ -68,6 +68,10 @@ class Engine:
         self.log = logging.getLogger("engine")
         self._template_cache: dict[str, Image] = {}
         self._popup_count = 0
+        # 第一层去重：dismiss_popups 返回前记下"最后一帧 + find_popup 结果"，
+        # ensure_main 直接复用这一帧做 at_main 判定，不再"清场扫一遍、马上再截一张再扫一遍"。
+        # 只存活到下一次截图/动作前；任何动作或新 shot 都会让调用方重新取帧。
+        self._dismiss_frame: tuple[Image, dict | None, set] | None = None
         # 验证期：每步执行前后自动截图归档（同进程顺序截图，不会与他人抢 ADB）
         self.debug_shots = bool(cfg.get("state", {}).get("debug_shots", False))
         # raw 截图开关（默认开）；无 numpy 时 decode_raw 返回 None 自动退回 PNG
@@ -347,6 +351,7 @@ class Engine:
         - keep: 本次例外保留的弹窗 id 集合（如签到未关完时保留本体）
         - 检测到陌生弹窗 → 按 unknown_policy 处理（abort=抛异常）
         """
+        self._dismiss_frame = None
         keep = keep or set()
         for _ in range(max_count):
             img = self.shot()
@@ -374,10 +379,12 @@ class Engine:
                     self.log.warning("检测到陌生弹窗，按配置忽略")
                 if require and self._popup_count == 0:
                     raise GameAborted("未检测到预期的弹窗")
+                self._dismiss_frame = (img, item, keep)
                 return
             if item.get("id") in keep:
                 if require:
                     self._popup_count += 1
+                self._dismiss_frame = (img, item, keep)
                 return
             if item.get("abort", False):
                 raise GameAborted(f"遇到需人工处理的弹窗：{item.get('desc', item['id'])}")
@@ -385,13 +392,16 @@ class Engine:
                 # 任务流程需要的弹窗：保留，不参与清场
                 if require:
                     self._popup_count += 1
+                self._dismiss_frame = (img, item, keep)
                 return
             if not self._close_one(img, item):
                 break
 
         final = self.shot()
         kept = [p for p in self.popup_items if p.get("id") in keep and self.check_signal(final, p["signal"])]
-        if not kept and self.find_popup(final) is None and not self.has_unknown_popup(final):
+        # 上面已确认 find_popup(final) 为 None，这里不再让 has_unknown_popup 重扫登记表
+        if not kept and self.find_popup(final) is None and not self.has_unknown_popup(final, skip_popup_scan=True):
+            self._dismiss_frame = (final, None, keep)
             return
         raise GameAborted(f"弹窗超过 {max_count} 次仍未关闭，疑似界面异常")
 
@@ -435,17 +445,26 @@ class Engine:
         """
         self.dismiss_popups(max_count=8)
         for i in range(max_back):
-            img = self.shot()
-            if self.check_signal(img, "at_main") and self.find_popup(img) is None:
+            # 刚清完场时直接复用那次扫描的帧和结果（同一帧只扫一次弹窗登记表）；
+            # 没有缓存（异常分支/兜底）才新截一张。
+            cached = self._dismiss_frame
+            self._dismiss_frame = None
+            if cached is not None:
+                img, item, _keep = cached
+            else:
+                img = self.shot()
+                item = self.find_popup(img)
+            if self.check_signal(img, "at_main") and item is None:
                 self.log.debug("已在主界面")
                 return
-            item = self.find_popup(img)
             if item and item.get("abort", False):
                 raise GameAborted(f"遇到需人工处理的弹窗：{item.get('desc', item['id'])}")
             if item and item.get("auto_close", True):
                 self._close_one(img, item)
                 continue
-            if self.has_unknown_popup(img):
+            # 走到这里 item 只可能是 None（非自动关闭的弹窗如购买弹窗直接走返回流程）；
+            # 已知 find_popup 为 None，不再让 has_unknown_popup 重复扫登记表。
+            if item is None and self.has_unknown_popup(img, skip_popup_scan=True):
                 raise GameAborted("返回主界面途中遇到陌生弹窗，已停止")
             self.back()
             self.dismiss_popups(max_count=3)
@@ -979,8 +998,8 @@ class Engine:
             self.dismiss_popups()
 
         elif action == "navigate_until":
+            # navigate_until 内部点完已经 dismiss_popups 过，外层不再重复清场
             self.navigate_until(step)
-            self.dismiss_popups()
 
         elif action == "back":
             self.back()
