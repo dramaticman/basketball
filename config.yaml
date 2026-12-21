@@ -6,8 +6,8 @@
 
 device:
   serial: "127.0.0.1:16384"   # 单实例模式用；多开时由 instances[].muum_index 自动发现端口覆盖
-  adb_path: "D:\\Program Files\\Netease\\MuMu\\nx_device\\12.0\\shell\\adb.exe"
-  muum_manager: "D:\\Program Files\\Netease\\MuMu\\nx_main\\MuMuManager.exe"
+  adb_path: "C:\\MyApp\\MuMuPlayer\\nx_device\\15.0\\shell\\adb.exe"
+  muum_manager: "C:\\MyApp\\MuMuPlayer\\nx_main\\MuMuManager.exe"
   package: "com.dyyfgame.kuroko.yofun.mumu"
   width: 1600          # 游戏横屏后的截图宽度（所有坐标/模板的基准）
   height: 900          # 游戏横屏后的截图高度
@@ -79,6 +79,13 @@ popups:
       - {type: tap, at: [800, 846], wait: 1.2}     # 底部"点击屏幕继续/关闭"
       - {type: back, wait: 1.5}                    # 返回键（兜底）
   items:
+    # 安卓系统通知权限弹窗（新号/清缓存后首次点屏出现）位于最顶层，必须最先处理；
+    # 点"不允许"（800,574）即可关闭，不授通知权限也不影响游戏流程。
+    - id: sys_notify_permission
+      desc: "安卓系统通知权限弹窗（允许/不允许）：点不允许"
+      signal: sys_notify_permission
+      close: {type: tap, at: [800, 574]}
+      auto_close: true
     # 全屏活动介绍弹窗（会盖住一切），必须最先处理：先勾"今日不再提示"再关闭，
     # 避免当天反复弹出打断后续任务。
     - id: activity_intro
@@ -153,6 +160,13 @@ popups:
 # 界面特征检测区域（用于判断当前状态）
 # 每个检测项：区域 + 参考色 + 容差 + 命中比例
 signals:
+  sys_notify_permission:
+    desc: "安卓系统通知权限弹窗的'不允许'按钮（清缓存/新设备首次启动出现）"
+    kind: template
+    template: sys_notify_deny.png
+    box: [700, 530, 920, 615]   # 小框走全精度匹配（大框会走粗搜，小模板会被跨过）
+    threshold: 0.9
+    step: 1
   popup_congrats:
     desc: "恭喜获得横幅模板（左上角蓝色横幅，位置随弹窗类型变化，需搜索）"
     kind: template
@@ -307,20 +321,18 @@ signals:
   # 两串只差一个字符，交叉分 0.878 vs 阈值 0.9，余量 0.02 太危险；
   # 单字比对是 1.000 vs 0.663，余量 0.34。
   limit_num_0:
-    desc: "日限购分子=0（今日未购买）"
-    desc: "蜂蜜柠檬x10 的日限购 0/100（今日未购买）；2026-12-20 本机重采（旧模板本机实测仅 0.862 未过 0.9，新模板 1.000）"
+    desc: "蜂蜜柠檬x10 的日限购 0/100（今日未购买）；12-21 实测不同账号/帧下 0 得分 0.87~1.00，阈值放到 0.78（对 5 的交叉分仅 0.64）"
     kind: template
     template: limit_num_0.png
     box: [700, 300, 1200, 750]
-    threshold: 0.9
+    threshold: 0.78
     step: 1
   limit_num_5:
-    desc: "日限购分子=5（今日已购买 5 个）"
-    desc: "日限购 5/100（今日已购买 5 个）；模板需在首次真实购买后采集"
+    desc: "日限购 5/100（今日已购买 5 个）；与 0 交叉分 0.61，阈值 0.78（实测 5 得分 0.96）"
     kind: template
     template: limit_num_5.png
     box: [700, 300, 1200, 750]
-    threshold: 0.9
+    threshold: 0.78
     step: 1
   honey_unsold:
     desc: "蜂蜜柠檬×10 的'日限购: 0/100'（今日尚未购买）；已购买时显示 5/100 等，模板不匹配"

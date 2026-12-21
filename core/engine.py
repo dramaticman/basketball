@@ -806,6 +806,13 @@ class Engine:
             backs = 0
             while time.time() < deadline:
                 img = self.shot()
+                # 系统通知权限弹窗在登录开屏点击后弹出，会挡住后续所有判断，
+                # 必须先点"不允许"关掉（否则会落入下面的按返回分支）
+                if self.check_signal(img, "sys_notify_permission"):
+                    self.log.info("检测到系统通知权限弹窗 → 点不允许")
+                    self.adb.tap(800, 574)
+                    time.sleep(1.5)
+                    continue
                 if self.check_signal(img, "signin_dialog"):
                     self.log.info("签到弹窗已出现")
                     return StepResult(True)
