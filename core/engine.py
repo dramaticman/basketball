@@ -370,7 +370,7 @@ class Engine:
 
     def dismiss_popups(
         self,
-        max_count: int = 8,
+        max_count: int = 12,
         require: bool = False,
         keep: set[str] | None = None,
     ) -> None:
@@ -472,7 +472,7 @@ class Engine:
         主界面判定为双条件：底部菜单栏模板命中 + 无任何登记表弹窗。
         这样签到弹窗（底部菜单栏仍可见）不会被误判为主界面。
         """
-        self.dismiss_popups(max_count=8)
+        self.dismiss_popups(max_count=12)
         for i in range(max_back):
             # 刚清完场时直接复用那次扫描的帧和结果（同一帧只扫一次弹窗登记表）；
             # 没有缓存（异常分支/兜底）才新截一张。
@@ -496,7 +496,9 @@ class Engine:
             if item is None and self.has_unknown_popup(img, skip_popup_scan=True):
                 raise GameAborted("返回主界面途中遇到陌生弹窗，已停止")
             self.back()
-            self.dismiss_popups(max_count=3)
+            # 新号/回归号的弹窗可能成串出现（签到→赛季热区→热区引导4页→重置说明），
+            # 上限太小会在中途抛"弹窗超过 N 次"导致整个任务失败（12-22 T1 实测）。
+            self.dismiss_popups(max_count=12)
         raise GameAborted(f"返回 {max_back} 次仍未到主界面，可能卡在异常页面")
 
     # ---------- 界面断言 ----------
@@ -804,6 +806,8 @@ class Engine:
             login_tap = step.get("login_tap", [800, 470])
             deadline = time.time() + float(step.get("timeout", 35))
             backs = 0
+            grace_until = 0.0
+            loading_logged = False
             while time.time() < deadline:
                 img = self.shot()
                 # 系统通知权限弹窗在登录开屏点击后弹出，会挡住后续所有判断，
@@ -819,22 +823,43 @@ class Engine:
                 if self.check_signal(img, "login_page"):
                     self.log.info("在登录开屏页 → 点屏幕进入游戏")
                     self.adb.tap(*login_tap)
+                    grace_until = time.time() + float(step.get("loading_grace", 12))
                     time.sleep(4.0)
                     continue
                 if self.check_signal(img, "at_main"):
                     # 已到主界面：签到弹窗是延迟弹出的。12-17 实测两号都在回到
                     # 主界面后约 15s 才出现（原来只等 2.4s → 判"没有弹窗"，然后
                     # T1 的 ensure_main 清场把它顺手点掉，T2 永远记成"未检测到"）。
-                    # 这里最多等 main_wait 秒，每秒查一次。
+                    # 新号/回归号进入主界面后还会自动跳到"活动大厅"，等在这里只查
+                    # 签到弹窗会空等到超时（12-22 实测 T2 因此漏签），所以离开主界面
+                    # 就按返回把它拉回来，返回主界面时签到弹窗才会弹出。
                     main_wait = float(step.get("main_wait", 20))
                     deadline2 = time.time() + main_wait
                     while time.time() < deadline2:
                         time.sleep(0.8)
-                        if self.check_signal(self.shot(), "signin_dialog"):
+                        cur = self.shot()
+                        if self.check_signal(cur, "sys_notify_permission"):
+                            self.log.info("检测到系统通知权限弹窗 → 点不允许")
+                            self.adb.tap(800, 574)
+                            time.sleep(1.0)
+                            continue
+                        if self.check_signal(cur, "signin_dialog"):
                             self.log.info("签到弹窗已出现")
                             return StepResult(True)
+                        if not self.check_signal(cur, "at_main") and backs < 10:
+                            self.log.info("主界面被自动切走（活动大厅等）→ 返回主界面触发签到弹窗")
+                            self.back()
+                            backs += 1
+                            time.sleep(1.0)
                     self.log.info("已在主界面，等待 %.0fs 未出现签到弹窗", main_wait)
                     return StepResult(True)
+                if time.time() < grace_until:
+                    # 点完开屏后的加载动画期间画面不匹配任何信号，别按返回
+                    if not loading_logged:
+                        self.log.info("登录加载中，等待进入游戏...")
+                        loading_logged = True
+                    time.sleep(1.0)
+                    continue
                 # 活动大厅等二级页：按返回（不碰弹窗）触发主界面弹窗
                 if backs < 6:
                     self.back()
