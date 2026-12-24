@@ -99,6 +99,14 @@ popups:
       signal: event_xmas_flip
       close: {type: sequence, steps: [[300, 834], [1397, 76]], interval: 0.8}
       auto_close: true
+    # 通用活动全屏弹窗兜底：靠左下"今日不再提示"提示文字识别。以后换新活动标题
+    # （圣诞/新年/春节…）即使没来得及补模板，也能点右上X关掉；不勾选（避免重复弹出时被误取消勾选）。
+    # 必须排在具体活动弹窗之后（具体条目会先命中并顺手勾选"今日不再提示"）。
+    - id: event_popup_generic
+      desc: "通用全屏活动弹窗（左下'今日不再提示'特征）：点右上X关闭"
+      signal: event_popup_no_tip
+      close: {type: tap, at: [1397, 76]}
+      auto_close: true
     # 全屏活动介绍弹窗（会盖住一切），必须最先处理：先勾"今日不再提示"再关闭，
     # 避免当天反复弹出打断后续任务。
     - id: activity_intro
@@ -274,6 +282,12 @@ signals:
     kind: template
     template: event_xmas_flip.png
     box: [340, 150, 900, 360]
+    threshold: 0.85
+  event_popup_no_tip:
+    desc: "全屏活动弹窗通用特征：左下'今日不再提示'文字（勾选/未勾选都命中；实测两个圣诞弹窗 1.000，正常页面 ≤0.66）"
+    kind: template
+    template: event_popup_no_tip_hint.png
+    box: [200, 790, 500, 865]   # 300x75=22500≤40000，走全精度匹配；阈值 0.85（正常页面 ≤0.66）
     threshold: 0.85
   # ---------- T7 小助手任务页 ----------
   task_page:

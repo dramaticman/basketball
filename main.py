@@ -376,6 +376,10 @@ def main() -> int:
             if not target.get("login_id") or not target.get("password"):
                 raise SystemExit(f"账号 {args.switch} 缺少 login_id/password")
             log.info("切换账号: %s (%s)", target.get("name") or target["key"], target["login_id"])
+            # 切换过程中 ensure_main 可能顺手完成签到（close_popup 会记 T2 完成），
+            # 必须先把账号标识改成目标号，否则 T2 进度会写到默认账号(acc01)名下。
+            cfg["device"]["account"] = target["key"]
+            engine = Engine(adb, cfg, BASE_DIR)
             AccountSwitcher(adb, engine).switch(target["login_id"], target["password"])
             log.info("账号切换完成。如需继续跑任务，不带 --switch 再执行一次")
             return 0
@@ -396,8 +400,10 @@ def main() -> int:
             raise SystemExit(f"账号 {target_key} 缺少 login_id/password，请先补全 accounts.yaml")
 
         log.info("[轮换] 目标账号 %s (%s)", target.get("name") or target_key, target["login_id"])
-        AccountSwitcher(adb, engine).switch(target["login_id"], target["password"])
+        # 同上：先切到目标号标识，切换过程中触发的签到/进度都记在目标号名下
         cfg["device"]["account"] = target_key
+        engine = Engine(adb, cfg, BASE_DIR)
+        AccountSwitcher(adb, engine).switch(target["login_id"], target["password"])
         (BASE_DIR / "state").mkdir(exist_ok=True)
         rot_file.write_text(json.dumps({"next_index": (idx + 1) % len(order)}, ensure_ascii=False),
                             encoding="utf-8")
