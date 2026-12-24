@@ -86,6 +86,19 @@ popups:
       signal: sys_notify_permission
       close: {type: tap, at: [800, 574]}
       auto_close: true
+    # 12-24 更新后新增：登录后主界面连弹两个全屏圣诞活动弹窗（圣诞狂欢 → 圣诞翻翻乐）。
+    # 都带左下"今日不再提示"勾选框（[300,834]）和右上 X（[1397,76]）；先勾选再点 X，
+    # 避免当天每次回主界面都重复弹。两个弹窗的识别模板分别取自各自标题。
+    - id: event_xmas_carnival
+      desc: "圣诞活动全屏弹窗：帝光奇迹 圣诞狂欢（勾今日不再提示 → 点右上X）"
+      signal: event_xmas_carnival
+      close: {type: sequence, steps: [[300, 834], [1397, 76]], interval: 0.8}
+      auto_close: true
+    - id: event_xmas_flip
+      desc: "圣诞活动全屏弹窗：圣诞翻翻乐（勾今日不再提示 → 点右上X）"
+      signal: event_xmas_flip
+      close: {type: sequence, steps: [[300, 834], [1397, 76]], interval: 0.8}
+      auto_close: true
     # 全屏活动介绍弹窗（会盖住一切），必须最先处理：先勾"今日不再提示"再关闭，
     # 避免当天反复弹出打断后续任务。
     - id: activity_intro
@@ -250,6 +263,18 @@ signals:
     box: [800, 120, 1400, 300]
     threshold: 0.85
     step: 3
+  event_xmas_carnival:
+    desc: "12-24 更新新增：圣诞活动全屏弹窗'帝光奇迹 圣诞狂欢'（实测本弹窗 1.000，其它界面 ≤0.21）"
+    kind: template
+    template: event_xmas_carnival.png
+    box: [300, 170, 920, 450]
+    threshold: 0.85
+  event_xmas_flip:
+    desc: "12-24 更新新增：圣诞活动全屏弹窗'圣诞翻翻乐'（紧随圣诞狂欢之后弹出；实测 1.000，其它界面 ≤0.21）"
+    kind: template
+    template: event_xmas_flip.png
+    box: [340, 150, 900, 360]
+    threshold: 0.85
   # ---------- T7 小助手任务页 ----------
   task_page:
     desc: "任务页左上'TASK 任务'标题（确认已进入小助手任务页）"
