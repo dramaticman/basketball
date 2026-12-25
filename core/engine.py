@@ -887,15 +887,21 @@ class Engine:
         elif action == "collapse_drawers":
             # 商城左侧是"手风琴"抽屉：展开哪一项会改变其余项的行高，
             # 固定坐标/固定模板都会错位。所以先全部收起，再按折叠态导航。
-            # 判据：子项标记可见 = 该父项处于展开态 -> 再点父项收起。
-            pairs = [(self.load_template(d["parent"]), self.load_template(d["child"]),
-                      tuple(d.get("child_box", (0, 60, 260, 900))))
-                     for d in step["drawers"]]
+            # 子项标记可见 = 该父项处于展开态 -> 再点父项收起。
+            # children: 同一子项的多种状态模板（如"养成特惠"选中时是白底、未选中是蓝底），
+            # 任一命中即视为展开；child 为旧配置的单项写法，保持兼容。
+            pairs = []
+            for d in step["drawers"]:
+                names = d.get("children") or [d["child"]]
+                pairs.append((self.load_template(d["parent"]),
+                              [self.load_template(n) for n in names],
+                              tuple(d.get("child_box", (0, 60, 320, 900)))))
             for rnd in range(4):
                 expanded = False
-                for parent, child, cbox in pairs:
+                for parent, children, cbox in pairs:
                     img = self.shot()
-                    if template_match(img, child, threshold=0.9, step=1, search_box=cbox) is None:
+                    if not any(template_match(img, child, threshold=0.9, step=1, search_box=cbox)
+                               for child in children):
                         continue
                     ph = template_match(img, parent, threshold=0.85, step=2, search_box=cbox)
                     if ph is None:

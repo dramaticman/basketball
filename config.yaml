@@ -116,6 +116,13 @@ popups:
       auto_close: true
     # congrats 是最底层之上的奖励遮罩弹窗，必须排在最前：
     # 签到/抽奖的"恭喜获得"会盖住底层弹窗，若底层弹窗先被识别会导致点空、日志错乱。
+    # "恭喜获得（物品）"带 暂不使用/立即使用 按钮的版本：必须排在 congrats 之前识别，
+    # 否则会被当成普通恭喜弹窗去点顶部 [800,30]（该位置无效）而反复关不掉。点"暂不使用"收进背包。
+    - id: congrats_use_prompt
+      desc: "恭喜获得（带'暂不使用/立即使用'按钮）：点暂不使用"
+      signal: congrats_use_prompt
+      close: {type: tap, at: [649, 717]}
+      auto_close: true
     - id: congrats
       desc: "恭喜获得弹窗（顶层奖励遮罩，优先关闭）"
       signal: popup_congrats
@@ -188,6 +195,12 @@ signals:
     box: [700, 530, 920, 615]   # 小框走全精度匹配（大框会走粗搜，小模板会被跨过）
     threshold: 0.9
     step: 1
+  congrats_use_prompt:
+    desc: "恭喜获得物品提示的'暂不使用'按钮（购买免费福袋后弹出，带暂不使用/立即使用两按钮；实测 1.000，其它界面 ≤0.49）"
+    kind: template
+    template: congrats_use_prompt.png
+    box: [500, 660, 820, 780]   # 320x120=38400≤40000，走全精度匹配；阈值 0.85
+    threshold: 0.85
   popup_congrats:
     desc: "恭喜获得横幅模板（左上角蓝色横幅，位置随弹窗类型变化，需搜索）"
     kind: template
@@ -446,6 +459,24 @@ signals:
     template: daily_page_marker.png
     box: [0, 580, 230, 880]
     threshold: 0.85
+  special_drawer_open:
+    desc: "特惠商城抽屉已展开：二级'养成特惠'项出现（选中态 0.848 / 未选中更高；折叠态 ≤0.56）"
+    kind: template
+    template: sub_special.png
+    box: [0, 60, 320, 900]
+    threshold: 0.75
+  free_pack_item:
+    desc: "养成特惠 钻石福袋 商品图标（带'福'字福袋+×1；实测本商品 1.000，其它页面 ≤0.16）"
+    kind: template
+    template: free_pack_item.png
+    box: [295, 188, 525, 352]   # 230x164≤40000，走全精度匹配
+    threshold: 0.85
+  free_pack_free:
+    desc: "钻石福袋的'免费'按钮（日限购 0/1 时可领；实测 1.000，其它页面 ≤0.16）"
+    kind: template
+    template: free_pack_free.png
+    box: [280, 400, 550, 485]   # 270x85≤40000，走全精度匹配
+    threshold: 0.85
 
 # 任务定义：步骤序列
 # action 类型：tap / swipe / wait / detect / tap_if / scroll_until
@@ -490,6 +521,45 @@ tasks:
       - {action: verify_popup, wait_until: 16, tap_to_skip: true, desc: "验证恭喜获得弹窗"}
       - {action: back, desc: "返回扭蛋列表"}
 
+  # T8 在买蜂蜜柠檬(T4)之前执行：每日免费领养成特惠的钻石福袋。
+  # 商城左侧是手风琴抽屉，不同展开状态会改行高/错位 —— 先收起所有抽屉，
+  # 再展开特惠商城 → 点养成特惠 → 在商品列表左上第1个点"免费"。
+  - id: T8
+    name: "每日免费钻石福袋"
+    enabled: true
+    steps:
+      # 硬性每日一次：领过就写标记，当天重复运行直接跳过
+      - {action: daily_guard, guard_key: "free_pack_diamond", desc: "今日已领过则跳过"}
+      - {action: tap, at: [87, 495], wait: 1.5, expect_not: at_main, desc: "主界面 → 商城"}
+      # 先关闭其他抽屉；特惠商城若处于展开态（养成特惠选中态白底模板）也一并收起
+      - {action: collapse_drawers,
+         drawers: [{parent: special_drawer.png, child: sub_special.png,
+                    children: [sub_special.png, sub_special_selected.png]},
+                   {parent: daily_drawer.png, child: daily_sub.png},
+                   {parent: player_drawer.png, child: sub_player.png}],
+         desc: "收起左侧所有抽屉（含特惠商城）"}
+      # 展开特惠商城（navigate_until 自带重试：若已被展开会点了收起，下一轮再点回来）
+      - {action: navigate_until, template: "special_drawer.png",
+         search_box: [0, 60, 320, 850], swipe: [95, 700, 95, 300],
+         expect: special_drawer_open, threshold: 0.75, max_tries: 4,
+         desc: "展开特惠商城抽屉"}
+      # 点二级养成特惠，右侧切到养成特惠商品列表
+      - {action: navigate_until, template: "sub_special.png",
+         search_box: [0, 60, 320, 850], threshold: 0.75, max_tries: 3,
+         desc: "点二级养成特惠进入商品列表"}
+      # 免费按钮不在（已领取后按钮变灰"已售罄"）→ 跳过，避免空点
+      - {action: detect, signal: free_pack_free, skip_if_absent: true, desc: "免费按钮不在（今日已领取），跳过任务"}
+      # 确认到了养成特惠商品列表（钻石福袋图标在左上固定位置）
+      - {action: detect, signal: free_pack_item, required: true, desc: "确认养成特惠页面出现钻石福袋"}
+      # 点"免费"会先弹购买确认弹窗（数量1/价格免费），再点确定才真正领取
+      - {action: tap_template, template: "free_pack_free.png", search_box: [280, 400, 550, 485],
+         threshold: 0.85, wait: 1.5, no_dismiss: true, desc: "点击免费打开购买确认弹窗"}
+      - {action: detect, signal: purchase_dialog, required: true, wait_until: 4, desc: "确认购买弹窗已出现（免费）"}
+      - {action: tap, at: [976, 740], wait: 2.0, no_dismiss: true, desc: "点确定领取钻石福袋"}
+      - {action: verify_popup, wait_until: 8, desc: "验证恭喜获得弹窗（点暂不使用收进背包）"}
+      # 领取成功后落每日标记
+      - {action: daily_mark, guard_key: "free_pack_diamond", desc: "记录今日已领钻石福袋"}
+
   - id: T4
     name: "每日消费1000金币"
     enabled: true
@@ -501,7 +571,8 @@ tasks:
       # 步骤1：点特惠商城，收起默认展开的抽屉（无校验，点击即完成）
       # 左侧是手风琴抽屉，展开项会改变其余项行高 —— 先全部收起，再按折叠态导航
       - {action: collapse_drawers,
-         drawers: [{parent: special_drawer.png, child: sub_special.png},
+         drawers: [{parent: special_drawer.png, child: sub_special.png,
+                    children: [sub_special.png, sub_special_selected.png]},
                    {parent: daily_drawer.png, child: daily_sub.png},
                    {parent: player_drawer.png, child: sub_player.png}],
          desc: "收起左侧所有抽屉"}
