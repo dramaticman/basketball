@@ -548,7 +548,7 @@ tasks:
          search_box: [0, 60, 320, 850], threshold: 0.75, max_tries: 3,
          desc: "点二级养成特惠进入商品列表"}
       # 免费按钮不在（已领取后按钮变灰"已售罄"）→ 跳过，避免空点
-      - {action: detect, signal: free_pack_free, skip_if_absent: true, desc: "免费按钮不在（今日已领取），跳过任务"}
+      - {action: detect, signal: free_pack_free, skip_if_absent: true, desc: "免费按钮在（今日可领）；不在(已售罄)则跳过"}
       # 确认到了养成特惠商品列表（钻石福袋图标在左上固定位置）
       - {action: detect, signal: free_pack_item, required: true, desc: "确认养成特惠页面出现钻石福袋"}
       # 点"免费"会先弹购买确认弹窗（数量1/价格免费），再点确定才真正领取
