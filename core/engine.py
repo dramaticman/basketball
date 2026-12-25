@@ -846,11 +846,19 @@ class Engine:
                         if self.check_signal(cur, "signin_dialog"):
                             self.log.info("签到弹窗已出现")
                             return StepResult(True)
-                        if not self.check_signal(cur, "at_main") and backs < 10:
-                            self.log.info("主界面被自动切走（活动大厅等）→ 返回主界面触发签到弹窗")
-                            self.back()
-                            backs += 1
-                            time.sleep(1.0)
+                        if not self.check_signal(cur, "at_main"):
+                            # 先关掉挡在主界面上的已登记弹窗（如全屏圣诞活动弹窗）：
+                            # 这类弹窗按返回无效，只会空耗 20s 等待并导致 T2 漏签。
+                            item = self.find_popup(cur, skip={"signin_dialog"})
+                            if item and item.get("auto_close", True) and not item.get("abort", False):
+                                self.log.info("等签到期间发现弹窗 [%s] → 关闭", item["id"])
+                                self._close_one(cur, item)
+                                continue
+                            if backs < 10:
+                                self.log.info("主界面被自动切走（活动大厅等）→ 返回主界面触发签到弹窗")
+                                self.back()
+                                backs += 1
+                                time.sleep(1.0)
                     self.log.info("已在主界面，等待 %.0fs 未出现签到弹窗", main_wait)
                     return StepResult(True)
                 if time.time() < grace_until:
@@ -859,6 +867,12 @@ class Engine:
                         self.log.info("登录加载中，等待进入游戏...")
                         loading_logged = True
                     time.sleep(1.0)
+                    continue
+                # 主界面上若有已登记的自动关闭弹窗（全屏活动弹窗等），先关掉再判断
+                item = self.find_popup(img, skip={"signin_dialog"})
+                if item and item.get("auto_close", True) and not item.get("abort", False):
+                    self.log.info("预热期间发现弹窗 [%s] → 关闭", item["id"])
+                    self._close_one(img, item)
                     continue
                 # 活动大厅等二级页：按返回（不碰弹窗）触发主界面弹窗
                 if backs < 6:
